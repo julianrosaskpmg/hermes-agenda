@@ -1,7 +1,7 @@
 {
   "version": 1,
   "hooks": {
-    "userPromptTransformed": [
+    "userPromptSubmitted": [
       { "type": "command", "command": "\"${PLUGIN_ROOT}/bin/agenda\" hook copilot", "timeout": 10 }
     ]
   }

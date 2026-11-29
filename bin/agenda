@@ -88,10 +88,9 @@ def hook(host, session=None):
         text, fresh = core.due_now(data.get("conversationId") or "cli")
         steps = [{"systemMessage": {"systemMessage": text}}] if text and fresh else []
         print(json.dumps({"injectSteps": steps} if steps else {}))
-    elif host == "copilot":  # userPromptTransformed: the reply replaces the transformed prompt, so keep all of it
+    elif host == "copilot":  # userPromptSubmitted: camelCase input, top-level additionalContext reply
         text, fresh = core.due_now(data.get("sessionId") or "cli")
-        prompt = data.get("transformedPrompt") or data.get("prompt") or ""
-        print(json.dumps({"modifiedTransformedPrompt": f"{prompt}\n\n{text}"} if text and fresh else {}))
+        print(json.dumps({"additionalContext": text} if text and fresh else {}))
     elif host == "cursor":  # sessionStart only: Cursor has no per-prompt hook that can add context
         text, _ = core.due_now(data.get("session_id") or data.get("conversation_id") or "cli", first_turn=True)
         print(json.dumps({"additional_context": text} if text else {}))
