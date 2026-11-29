@@ -31,7 +31,7 @@ If you also use agenda from other agents, run version 1.1 or later in Hermes and
 
 ## Other agents
 
-One core (`core/agenda.py`, Python 3.9+, no dependencies) and a thin adapter per agent. Every agent gets the same `agenda` tool, and on one machine they all share one store, so an item added in Claude Code shows up in Hermes. Each agent installs it through its own plugin manager.
+One core (`core/agenda.py`, Python 3.10+, no dependencies) and a thin adapter per agent. Every agent gets the same `agenda` tool, and on one machine they all share one store, so an item added in Claude Code shows up in Hermes. Each agent installs it through its own plugin manager.
 
 | Agent | Install | Due list shown |
 |---|---|---|
@@ -47,7 +47,7 @@ One core (`core/agenda.py`, Python 3.9+, no dependencies) and a thin adapter per
 
 "Every turn" means a hook adds the due list before the model answers. It is small (about 50 tokens for one item, capped at `max_tokens`, 300 by default). Agents that keep it in the transcript get it again only when the list changes or an hour has passed, plus one line when everything they were shown is closed or snoozed. Where there is no per-turn hook, the tool description and the bundled `agenda` skill ask the model to run `agenda list` at the start of a session; Kiro loads the skill only when it judges the task relevant.
 
-Requirements: Linux or macOS (on Windows, run the agent in WSL) with Python 3.9+ on `PATH` as `python3`.
+Requirements: Linux or macOS (on Windows, run the agent in WSL) with Python 3.10+ on `PATH` as `python3`.
 
 Notes:
 
