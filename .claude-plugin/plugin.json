@@ -10,7 +10,7 @@
   },
   "hooks": {
     "UserPromptSubmit": [
-      { "hooks": [ { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/bin/agenda hook", "timeout": 10 } ] }
+      { "hooks": [ { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/bin/agenda hook claude", "timeout": 10 } ] }
     ]
   }
 }

@@ -27,31 +27,57 @@ That's enough to start. Optional settings, under `plugins.entries.agenda.setting
 
 Snooze and the per-turn list work with none of these set.
 
-## Other agents (Claude Code, Codex)
+## Other agents
 
-The same list works in other agents through `bin/agenda` (Python 3.9+, no dependencies). By default it uses the same store as Hermes on that machine, so an item added in one agent shows up in the others. Outside Hermes there are no alarms: items come up when due.
+One core (`core/agenda.py`, Python 3.9+, no dependencies) and a thin adapter per agent. Every agent gets the same `agenda` tool and the same list of what's due each turn, and on one machine they all share one store, so an item added in Claude Code shows up in Hermes. Only Hermes can set alarms (`remind_at`). In the other agents, items still come up when due, and closing an item cancels any alarm Hermes set for it.
 
-Claude Code:
+| Agent | Tool | Due list each turn |
+|---|---|---|
+| Hermes | plugin (`__init__.py`) | `pre_llm_call` hook |
+| Claude Code | MCP, via the plugin | `UserPromptSubmit` hook, via the plugin |
+| Codex | MCP | `UserPromptSubmit` hook |
+| Antigravity | MCP | `PreInvocation` hook |
+| OpenCode | MCP (Code Mode) | TS plugin (`adapters/opencode`) |
+| Pi | TS extension (`adapters/pi`) | same extension |
+
+For everything except Claude Code and Pi, clone the repo first. `AGENDA` below means the clone's path, written out in full.
+
+**Claude Code**
 
 ```text
 /plugin install agenda --marketplace zzzubair/hermes-agenda
 ```
 
-Codex (clone the repo, then):
-
-```bash
-codex mcp add agenda -- /path/to/hermes-agenda/bin/agenda mcp
-```
-
-and add the per-turn hook to `~/.codex/hooks.json` (Codex asks you to trust it on the next start):
+**Codex**: `codex mcp add agenda -- AGENDA/bin/agenda mcp`, then add this to `~/.codex/hooks.json` (Codex asks you to trust it on the next start):
 
 ```json
-{"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "/path/to/hermes-agenda/bin/agenda hook", "timeout": 10}]}]}}
+{"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "AGENDA/bin/agenda hook codex", "timeout": 10}]}]}}
 ```
 
-Any other MCP client (OpenCode and so on) can run `bin/agenda mcp` for the tool. `bin/agenda list`, `bin/agenda add "text" --when tomorrow --context "why"` and `bin/agenda done <id>` work from a shell too.
+**Antigravity**: `agy mcp add agenda AGENDA/bin/agenda mcp`, then add this to `~/.gemini/config/hooks.json`:
 
-Settings come from environment variables: `AGENDA_DIR` (store; default `$HERMES_HOME/agenda`, else `~/.hermes/agenda`), `AGENDA_USER_NAME`, `AGENDA_TIMEZONE`, `AGENDA_MAX_TOKENS`. Use `AGENDA_DIR` when your Hermes profile lives somewhere else.
+```json
+{"agenda": {"PreInvocation": [{"type": "command", "command": "AGENDA/bin/agenda hook agy", "timeout": 10}]}}
+```
+
+**OpenCode**: in `~/.config/opencode/opencode.json`:
+
+```json
+{
+  "plugin": ["AGENDA/adapters/opencode"],
+  "mcp": {"agenda": {"type": "local", "command": ["AGENDA/bin/agenda", "mcp"]}}
+}
+```
+
+**Pi**
+
+```bash
+pi install git:github.com/zzzubair/hermes-agenda
+```
+
+**Any other MCP client** can run `AGENDA/bin/agenda mcp` for the tool. From a shell: `bin/agenda list`, `bin/agenda add "text" --when tomorrow --context "why"`, `bin/agenda done <id>`.
+
+Outside Hermes, settings come from environment variables: `AGENDA_DIR` (the store; default `$HERMES_HOME/agenda`, else `~/.hermes/agenda`), `AGENDA_USER_NAME`, `AGENDA_TIMEZONE` and `AGENDA_MAX_TOKENS`. Set `AGENDA_DIR` when your Hermes profile lives somewhere else. The store is shared per machine; agents on different machines each have their own.
 
 ## What it does
 

@@ -1,0 +1,10 @@
+{
+  "name": "agenda",
+  "private": true,
+  "description": "The agent's own todo list, shared across agents. Pi package manifest; the logic is the Python core in core/.",
+  "license": "MIT",
+  "keywords": ["pi-package"],
+  "pi": {
+    "extensions": ["./adapters/pi/agenda.ts"]
+  }
+}

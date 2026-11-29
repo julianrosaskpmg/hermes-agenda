@@ -1,21 +1,42 @@
 #!/usr/bin/env python3
-"""Agenda outside Hermes: the same core as the Hermes plugin, for other agents.
+"""Agenda for agents other than Hermes: the same core, run from the command line.
 
-  agenda mcp                       stdio MCP server with the `agenda` tool
-  agenda hook                      per-turn hook: prints items due within 24h (reads hook JSON on stdin)
-  agenda list | search <query>     plain CLI; also add, done, drop, snooze, edit
+  agenda mcp                      stdio MCP server with the `agenda` tool (any MCP client)
+  agenda hook claude|codex|agy    per-turn hook: reads the hook JSON on stdin, prints that agent's reply
+  agenda hook text [SESSION]      plain due list for TS adapters (Pi, OpenCode); no SESSION = always full
+  agenda schema | call '<json>'   the tool's JSON schema, and one tool call, for TS adapters
+  agenda list | search <query>    plain CLI; also add, done, drop, snooze, edit
   agenda add "text" --when tomorrow --context "why, source, next step"
   agenda done <id> --note "outcome"
 
-Store: $AGENDA_DIR, else $HERMES_HOME/agenda, else ~/.hermes/agenda (shared with Hermes).
-Settings: AGENDA_USER_NAME, AGENDA_TIMEZONE, AGENDA_MAX_TOKENS. No alarms outside Hermes.
+Store: $AGENDA_DIR, else $HERMES_HOME/agenda, else ~/.hermes/agenda (shared with Hermes on this machine).
+Settings: AGENDA_USER_NAME, AGENDA_TIMEZONE, AGENDA_MAX_TOKENS. Alarms only work inside Hermes, but
+closing an item here still cancels the alarm Hermes set for it.
 """
-import importlib.util, json, sys
+import importlib.util, json, os, sys
 from pathlib import Path
 
-_spec = importlib.util.spec_from_file_location("agenda_core", Path(__file__).resolve().parent.parent / "__init__.py")
-core = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(core)
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load(name):
+    spec = importlib.util.spec_from_file_location(f"agenda_{name}", ROOT / "core" / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+core = _load("agenda")
+
+
+def _data_dir():
+    if os.environ.get("AGENDA_DIR"):
+        return Path(os.path.expanduser(os.environ["AGENDA_DIR"]))
+    return Path(os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")) / "agenda"
+
+
+core.configure(data_dir=_data_dir, setting=lambda key: os.environ.get("AGENDA_" + key.upper()),
+               alarms=_load("hermes_alarms").HermesAlarms(home=lambda: _data_dir().parent, cancel_only=True))
 
 
 def mcp():
@@ -46,16 +67,28 @@ def mcp():
         print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
 
 
-def hook():
-    """Claude Code / Codex UserPromptSubmit or SessionStart: add the due list as context, or nothing."""
+def hook(host, session=None):
+    """These agents keep injected context in the transcript, so only a new or changed list is sent."""
+    if host == "text":
+        text, fresh = core.due_now(session)
+        if text and fresh:
+            print(text)
+        return
     try:
         data = json.loads(sys.stdin.read() or "{}")
     except ValueError:
         data = {}
-    event = data.get("hook_event_name") or "UserPromptSubmit"
-    out = core.on_pre_llm_call(session_id=data.get("session_id") or "cli", is_first_turn=event == "SessionStart")
-    if out:
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": out["context"]}}))
+    if host in ("claude", "codex"):  # same contract: snake_case input, hookSpecificOutput reply
+        event = data.get("hook_event_name") or "UserPromptSubmit"
+        text, fresh = core.due_now(data.get("session_id") or "cli", first_turn=event == "SessionStart")
+        if text and fresh:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}))
+    elif host == "agy":  # Antigravity: camelCase input, injectSteps reply; PreInvocation runs before every model call
+        text, fresh = core.due_now(data.get("conversationId") or "cli")
+        steps = [{"systemMessage": {"systemMessage": text}}] if text and fresh else []
+        print(json.dumps({"injectSteps": steps} if steps else {}))
+    else:
+        sys.exit(f"agenda: unknown hook host {host!r} (claude, codex, agy, text)")
 
 
 POSITIONAL = {"add": "text", "edit": "id", "done": "id", "drop": "id", "snooze": "id", "search": "query"}
@@ -82,7 +115,11 @@ if __name__ == "__main__":
         print(__doc__.strip())
     elif cmd[0] == "mcp":
         mcp()
+    elif cmd[0] == "schema":
+        print(json.dumps(core.SCHEMA))
+    elif cmd[0] == "call":
+        print(core.handle(json.loads(cmd[1] if len(cmd) > 1 else sys.stdin.read())))
     elif cmd[0] == "hook":
-        hook()
+        hook(cmd[1] if len(cmd) > 1 else "claude", cmd[2] if len(cmd) > 2 else None)
     else:
         sys.exit(cli(cmd))

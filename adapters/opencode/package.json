@@ -1,0 +1,7 @@
+{
+  "name": "agenda-opencode",
+  "private": true,
+  "type": "module",
+  "main": "./agenda.ts",
+  "exports": { ".": "./agenda.ts" }
+}
