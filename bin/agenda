@@ -12,7 +12,7 @@
 
 Store: $AGENDA_DIR, else $HERMES_HOME/agenda, else ~/.hermes/agenda (shared with Hermes on this machine).
 Settings: AGENDA_USER_NAME, AGENDA_TIMEZONE, AGENDA_MAX_TOKENS. Alarms only work inside Hermes, but
-closing an item here still cancels the alarm Hermes set for it.
+closing an item here still cancels the alarm Hermes set for it (in $HERMES_HOME, else ~/.hermes).
 """
 import importlib.util, json, os, sys
 from pathlib import Path
@@ -30,46 +30,74 @@ def _load(name):
 core = _load("agenda")
 
 
+def _hermes_home():
+    return Path(os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes"))
+
+
 def _data_dir():
     if os.environ.get("AGENDA_DIR"):
         return Path(os.path.expanduser(os.environ["AGENDA_DIR"]))
-    return Path(os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")) / "agenda"
+    return _hermes_home() / "agenda"
 
 
 core.configure(data_dir=_data_dir, setting=lambda key: os.environ.get("AGENDA_" + key.upper()),
-               alarms=_load("hermes_alarms").HermesAlarms(home=lambda: _data_dir().parent, cancel_only=True))
+               alarms=_load("hermes_alarms").HermesAlarms(home=_hermes_home, cancel_only=True))
+
+VERSION = "1.1.0"
+PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")  # MCP revisions this server speaks
 
 
 def mcp():
-    """Minimal MCP over stdio (newline-delimited JSON-RPC): initialize, ping, tools/list, tools/call."""
+    """Minimal MCP over stdio (newline-delimited JSON-RPC): initialize, ping, tools/list, tools/call.
+    A bad message gets a JSON-RPC error and the server keeps reading."""
     tool = {"name": "agenda", "description": core.SCHEMA["description"], "inputSchema": core.SCHEMA["parameters"]}
+
+    def send(mid, result=None, error=None):
+        msg = {"jsonrpc": "2.0", "id": mid}
+        msg.update({"error": error} if error else {"result": result})
+        print(json.dumps(msg), flush=True)
+
     for line in sys.stdin:
+        if not line.strip():
+            continue
         try:
             msg = json.loads(line)
         except ValueError:
+            send(None, error={"code": -32700, "message": "parse error"})
+            continue
+        if not isinstance(msg, dict) or not isinstance(msg.get("method"), str):
+            if isinstance(msg, dict) and "method" not in msg and ("result" in msg or "error" in msg):
+                continue  # a reply to a request we never send
+            send(msg.get("id") if isinstance(msg, dict) else None, error={"code": -32600, "message": "invalid request"})
             continue
         if "id" not in msg:
             continue  # notification
-        method, params = msg.get("method"), msg.get("params") or {}
-        if method == "initialize":
-            result = {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
-                      "capabilities": {"tools": {}}, "serverInfo": {"name": "agenda", "version": "1.1.0"}}
-        elif method == "ping":
-            result = {}
-        elif method == "tools/list":
-            result = {"tools": [tool]}
-        elif method == "tools/call" and params.get("name") == "agenda":
-            text = core.handle(params.get("arguments") or {})
-            result = {"content": [{"type": "text", "text": text}], "isError": text.startswith("error")}
-        else:
-            reply = {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": f"unknown method {method}"}}
-            print(json.dumps(reply), flush=True)
-            continue
-        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+        mid, method = msg["id"], msg["method"]
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        try:
+            if method == "initialize":
+                asked = params.get("protocolVersion")
+                send(mid, {"protocolVersion": asked if asked in PROTOCOLS else PROTOCOLS[0],
+                           "capabilities": {"tools": {}}, "serverInfo": {"name": "agenda", "version": VERSION}})
+            elif method == "ping":
+                send(mid, {})
+            elif method == "tools/list":
+                send(mid, {"tools": [tool]})
+            elif method == "tools/call":
+                if params.get("name") != "agenda":
+                    send(mid, error={"code": -32602, "message": f"unknown tool {params.get('name')!r}"})
+                    continue
+                text = core.handle(params.get("arguments") if params.get("arguments") is not None else {})
+                send(mid, {"content": [{"type": "text", "text": text}], "isError": core.is_error(text)})
+            else:
+                send(mid, error={"code": -32601, "message": f"method not found: {method}"})
+        except Exception as e:
+            send(mid, error={"code": -32603, "message": f"internal error: {e}"})
 
 
 def hook(host, session=None):
-    """These agents keep injected context in the transcript, so only a new or changed list is sent."""
+    """These agents keep injected context in the transcript, so only a new or changed list is sent.
+    Without a session id there's nothing to dedupe against, so the full list goes every time."""
     if host == "text":
         text, fresh = core.due_now(session)
         if text and fresh:
@@ -81,39 +109,57 @@ def hook(host, session=None):
         data = {}
     if host in ("claude", "codex"):  # same contract: snake_case input, hookSpecificOutput reply
         event = data.get("hook_event_name") or "UserPromptSubmit"
-        text, fresh = core.due_now(data.get("session_id") or "cli", first_turn=event == "SessionStart")
+        text, fresh = core.due_now(data.get("session_id"), first_turn=event == "SessionStart")
         if text and fresh:
             print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}))
     elif host == "agy":  # Antigravity: camelCase input, injectSteps reply; PreInvocation runs before every model call
-        text, fresh = core.due_now(data.get("conversationId") or "cli")
+        text, fresh = core.due_now(data.get("conversationId"))
         steps = [{"systemMessage": {"systemMessage": text}}] if text and fresh else []
         print(json.dumps({"injectSteps": steps} if steps else {}))
     elif host == "copilot":  # userPromptSubmitted: camelCase input, top-level additionalContext reply
-        text, fresh = core.due_now(data.get("sessionId") or "cli")
+        text, fresh = core.due_now(data.get("sessionId"))
         print(json.dumps({"additionalContext": text} if text and fresh else {}))
     elif host == "cursor":  # sessionStart only: Cursor has no per-prompt hook that can add context
-        text, _ = core.due_now(data.get("session_id") or data.get("conversation_id") or "cli", first_turn=True)
+        text, _ = core.due_now(data.get("session_id") or data.get("conversation_id"), first_turn=True)
         print(json.dumps({"additional_context": text} if text else {}))
     else:
         sys.exit(f"agenda: unknown hook host {host!r} (claude, codex, agy, copilot, cursor, text)")
 
 
 POSITIONAL = {"add": "text", "edit": "id", "done": "id", "drop": "id", "snooze": "id", "search": "query"}
+OPTIONS = set(core.SCHEMA["parameters"]["properties"]) - {"action"}
 
 
 def cli(argv):
-    args, rest = {"action": argv[0]}, argv[1:]
+    action, rest = argv[0], argv[1:]
+    if action not in core.ACTIONS:
+        sys.exit(f"agenda: unknown command {action!r} (agenda --help)")
+    args = {"action": action}
     while rest:
         a = rest.pop(0)
-        if a.startswith("--") and rest:
-            args[a[2:].replace("-", "_")] = rest.pop(0)
-        elif argv[0] in POSITIONAL and POSITIONAL[argv[0]] not in args:
-            args[POSITIONAL[argv[0]]] = a
+        if a.startswith("--"):
+            key = a[2:].replace("-", "_")
+            if key not in OPTIONS:
+                sys.exit(f"agenda: unknown option {a}")
+            if not rest:
+                sys.exit(f"agenda: {a} needs a value")
+            args[key] = rest.pop(0)
+        elif action in POSITIONAL and POSITIONAL[action] not in args:
+            args[POSITIONAL[action]] = a
         else:
             sys.exit(f"agenda: unexpected argument {a!r}")
     text = core.handle(args)
     print(text)
-    return 1 if text.startswith(("error", "no open item", "unknown")) else 0
+    return 1 if core.is_error(text) else 0
+
+
+def call(raw):
+    try:
+        text = core.handle(json.loads(raw))
+    except ValueError as e:
+        text = f"error: arguments are not JSON ({e})"
+    print(text)
+    return 1 if core.is_error(text) else 0
 
 
 if __name__ == "__main__":
@@ -125,7 +171,7 @@ if __name__ == "__main__":
     elif cmd[0] == "schema":
         print(json.dumps(core.SCHEMA))
     elif cmd[0] == "call":
-        print(core.handle(json.loads(cmd[1] if len(cmd) > 1 else sys.stdin.read())))
+        sys.exit(call(cmd[1] if len(cmd) > 1 else sys.stdin.read()))
     elif cmd[0] == "hook":
         hook(cmd[1] if len(cmd) > 1 else "claude", cmd[2] if len(cmd) > 2 else None)
     else:

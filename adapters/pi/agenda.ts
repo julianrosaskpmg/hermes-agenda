@@ -5,9 +5,12 @@ import { fileURLToPath } from "node:url";
 
 const BIN = process.env.AGENDA_BIN || fileURLToPath(new URL("../../bin/agenda", import.meta.url));
 
+// Closing an item may wait for the store lock and a `hermes` cancel (up to 30s), so allow more than that.
 function run(args: string[]): Promise<string> {
   return new Promise((resolve, reject) =>
-    execFile(BIN, args, { encoding: "utf8", timeout: 15000 }, (err, out) => (err ? reject(err) : resolve(out.trim()))),
+    execFile(BIN, args, { encoding: "utf8", timeout: 60000 }, (err, out) =>
+      err ? reject(new Error(out?.trim() || err.message)) : resolve(out.trim()),
+    ),
   );
 }
 
@@ -19,6 +22,7 @@ export default function (pi: any) {
     label: "Agenda",
     description: schema.description,
     parameters: schema.parameters,
+    // `call` exits non-zero on a failed action; run() then throws, and Pi reports a tool error.
     async execute(_id: string, params: Record<string, unknown>) {
       const text = await run(["call", JSON.stringify(params)]);
       return { content: [{ type: "text", text }], details: {} };
