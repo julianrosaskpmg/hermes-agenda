@@ -21,6 +21,7 @@ class Store(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name) / "agenda"
         self.env = {**os.environ, "AGENDA_DIR": str(self.dir), "HERMES_HOME": str(Path(self.tmp.name) / "hermes")}
+        self.env.pop("AGENDA_PROJECT", None)
         self.core = load_core()
         self.core.configure(data_dir=lambda: self.dir, setting=lambda k: None)
 
@@ -30,7 +31,7 @@ class Store(unittest.TestCase):
 
     def run_bin(self, *args, stdin="", env=None):
         return subprocess.run([sys.executable, str(BIN), *args], input=stdin, capture_output=True,
-                              text=True, env=env or self.env, timeout=30)
+                              text=True, env=env or self.env, timeout=30, cwd=ROOT)  # the plugin folder: personal
 
     def add(self, text="t", when="+1h", **kw):
         out = self.core.handle({"action": "add", "text": text, "when": when, "context": "c", **kw})
@@ -653,6 +654,177 @@ class Runner(Store):
         self.assertIn("due soon", json.loads(r.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"])
         r = self.run_bin("hook", "cursor", stdin=json.dumps({"conversation_id": "u1"}))
         self.assertIn("due soon", json.loads(r.stdout)["additional_context"])
+
+
+def git(cwd, *args):
+    subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                   cwd=cwd, check=True, capture_output=True)
+
+
+class Projects(Store):
+    def setUp(self):
+        super().setUp()
+        base = Path(self.tmp.name).resolve()
+        self.a, self.b = base / "work" / "alpha", base / "work" / "beta"
+        for d, url in ((self.a, "git@github.com:me/Alpha.git"), (self.b, None)):
+            (d / "src").mkdir(parents=True)
+            git(d, "init", "-q")
+            if url:
+                git(d, "remote", "add", "origin", url)
+        self.A, self.B = self.core.project_of(self.a), self.core.project_of(self.b)
+
+    def test_project_is_the_repo_by_remote_else_folder(self):
+        self.assertEqual(self.A, ("project", "github.com/me/alpha", "Alpha"))
+        self.assertEqual(self.B, ("project", str(self.b), "beta"))
+        self.assertEqual(self.core.project_of(self.a / "src"), self.A)  # a subfolder is the same project
+        clone = Path(self.tmp.name).resolve() / "elsewhere" / "alpha-copy"
+        clone.mkdir(parents=True)
+        git(clone, "init", "-q")
+        git(clone, "remote", "add", "origin", "https://github.com/me/alpha")
+        self.assertEqual(self.core.project_of(clone).key, self.A.key)  # https and ssh clones share a list
+        git(self.b, "commit", "-q", "--allow-empty", "-m", "x")
+        wt = Path(self.tmp.name).resolve() / "beta-wt"
+        git(self.b, "worktree", "add", "-q", str(wt))
+        self.assertEqual(self.core.project_of(wt), self.B)  # a worktree is its repo
+        plain = Path(self.tmp.name).resolve() / "notes"
+        plain.mkdir()
+        self.assertEqual(self.core.project_of(plain), ("project", str(plain), "notes"))
+        for none in (Path.home(), "/", Path(self.tmp.name) / "missing"):
+            self.assertEqual(self.core.project_of(none), self.core.PERSONAL)
+
+    def fill(self):
+        self.add("alpha task", scope=self.A)
+        self.add("beta task", scope=self.B)
+        self.add("buy milk")
+        self.add("alpha later", when="+3d", scope=self.A)
+
+    def add(self, text="t", when="+1h", scope=None, **kw):
+        out = self.core.handle({"action": "add", "text": text, "when": when, "context": "c", **kw}, scope=scope)
+        self.assertTrue(out.startswith("added ["), out)
+        return out[7:11]
+
+    def test_a_project_sees_only_its_own_items(self):
+        self.fill()
+        text, _ = self.core.due_now("s", scope=self.A)
+        self.assertIn("alpha task", text)
+        self.assertNotIn("beta", text)
+        self.assertNotIn("milk", text)
+        self.assertTrue(text.startswith("[agenda] Alpha: 1 due"), text)
+        out = self.core.handle({"action": "list"}, scope=self.A)
+        self.assertIn("alpha later", out)
+        self.assertNotIn("milk", out)
+        self.assertNotIn("personal", out)  # nothing about other lists
+
+    def test_personal_view_counts_projects(self):
+        self.fill()
+        text, _ = self.core.due_now("h")
+        self.assertIn("buy milk", text)
+        self.assertNotIn("alpha task", text)
+        self.assertIn("Also due in projects: Alpha 1, beta 1", text)
+        out = self.core.handle({"action": "list"})
+        self.assertIn("Projects: Alpha 2, beta 1 open", out)
+        self.assertNotIn("alpha task", out)
+
+    def test_only_project_items_due_gives_one_count_line_then_unchanged(self):
+        self.add("alpha task", scope=self.A)
+        text, fresh = self.core.due_now("h")
+        self.assertTrue(fresh)
+        self.assertTrue(text.startswith("[agenda] nothing personal due; due within 24h in projects: Alpha 1"), text)
+        text, fresh = self.core.due_now("h")
+        self.assertFalse(fresh)
+        self.assertIn("unchanged", text)
+
+    def test_ids_work_from_any_project(self):
+        iid = self.add("beta task", scope=self.B)
+        self.assertTrue(self.core.handle({"action": "done", "id": iid}, scope=self.A).startswith("done"))
+
+    def test_project_argument(self):
+        self.fill()
+        out = self.core.handle({"action": "list", "project": "all"})
+        self.assertIn("(Alpha) alpha task", out)
+        self.assertIn("(beta) beta task", out)
+        out = self.core.handle({"action": "list", "project": "alpha"})  # by name, as Hermes would ask
+        self.assertIn("alpha later", out)
+        self.assertNotIn("milk", out)
+        out = self.core.handle({"action": "list", "project": str(self.b / "src")}, scope=self.A)  # by path
+        self.assertIn("beta task", out)
+        self.assertNotIn("alpha", out)
+        self.assertTrue(self.core.handle({"action": "add", "text": "x", "when": "+1h", "context": "c", "project": "all"}).startswith("error"))
+        self.assertTrue(self.core.handle({"action": "list", "project": "/no/such/dir"}).startswith("error"))
+        iid = self.add("move me", scope=self.A)
+        self.core.handle({"action": "edit", "id": iid, "project": "personal"})
+        self.assertIn("move me", self.core.handle({"action": "list"}))
+
+    def test_a_project_named_by_hand_joins_the_repo(self):
+        self.add("from hermes", project="Alpha")  # no Alpha items yet: a name-only project
+        self.add("from hermes 2", project="gamma")
+        self.assertIn("from hermes", self.core.handle({"action": "list"}, scope=self.A))
+        self.assertNotIn("from hermes 2", self.core.handle({"action": "list"}, scope=self.A))
+
+    def test_search_covers_every_project(self):
+        iid = self.add("alpha task", scope=self.A)
+        self.core.handle({"action": "done", "id": iid, "note": "ok"}, scope=self.A)
+        self.assertIn("done (Alpha): alpha task", self.core.handle({"action": "search", "query": "alpha"}))
+        self.assertEqual(self.core.handle({"action": "search", "query": "alpha", "project": "personal"}), "no archived match")
+
+    def test_hooks_use_the_agents_working_directory(self):
+        self.fill()
+        cases = [("claude", {"session_id": "c", "cwd": str(self.a / "src")}, lambda o: o["hookSpecificOutput"]["additionalContext"]),
+                 ("copilot", {"sessionId": "p", "workingDirectory": str(self.a)}, lambda o: o["additionalContext"]),
+                 ("agy", {"conversationId": "g", "cwd": str(ROOT), "workspacePaths": [str(self.a)]},
+                  lambda o: o["injectSteps"][0]["systemMessage"]["systemMessage"]),
+                 ("cursor", {"conversation_id": "u", "workspace_roots": [f"file://{self.a}"]}, lambda o: o["additional_context"])]
+        for host, data, get in cases:
+            text = get(json.loads(self.run_bin("hook", host, stdin=json.dumps(data)).stdout))
+            self.assertIn("alpha task", text, host)
+            self.assertNotIn("milk", text, host)
+        out = self.run_bin("hook", "text", "--cwd", str(self.b)).stdout
+        self.assertIn("beta task", out)
+        self.assertNotIn("alpha", out)
+
+    def test_cli_and_call_default_to_the_current_project(self):
+        self.fill()
+        r = subprocess.run([sys.executable, str(BIN), "list"], cwd=self.b, capture_output=True, text=True, env=self.env)
+        self.assertIn("beta task", r.stdout)
+        self.assertNotIn("milk", r.stdout)
+        r = self.run_bin("call", '{"action": "list"}', env={**self.env, "AGENDA_PROJECT": str(self.a)})
+        self.assertIn("alpha task", r.stdout)
+        self.assertNotIn("beta", r.stdout)
+
+    def test_mcp_asks_the_client_for_its_roots(self):
+        msgs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                 "params": {"protocolVersion": "2025-06-18", "capabilities": {"roots": {}}}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": "agenda-roots", "result": {"roots": [{"uri": f"file://{self.a}", "name": "a"}]}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                 "params": {"name": "agenda", "arguments": {"action": "add", "text": "via mcp", "when": "+1h", "context": "c"}}}]
+        r = self.run_bin("mcp", stdin="\n".join(json.dumps(m) for m in msgs) + "\n")
+        out = [json.loads(l) for l in r.stdout.splitlines()]
+        self.assertEqual(out[1], {"jsonrpc": "2.0", "id": "agenda-roots", "method": "roots/list"})
+        self.assertIn("to Alpha", out[2]["result"]["content"][0]["text"])
+        self.assertEqual(self.items()[0]["project"], "github.com/me/alpha")
+
+    def test_tool_description_says_whether_to_pass_project(self):
+        init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+        ask = {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+
+        def desc(env=None, caps=None):
+            i = json.loads(json.dumps(init))
+            if caps:
+                i["params"]["capabilities"] = caps
+            r = self.run_bin("mcp", stdin=json.dumps(i) + "\n" + json.dumps(ask) + "\n", env=env)
+            return json.loads(r.stdout.splitlines()[-1])["result"]["tools"][0]["description"]
+        self.assertIn("pass `project` = the absolute path", desc())  # started in the plugin folder, as Codex does
+        self.assertIn("here Alpha, and you see only", desc(env={**self.env, "AGENDA_PROJECT": str(self.a)}))
+        roots = desc(caps={"roots": {}})
+        self.assertIn("don't pass `project`", roots)
+        self.assertNotIn("absolute path", roots)
+        self.assertNotIn("absolute path", self.core.SCHEMA["description"])  # Hermes: personal, by name
+
+    def test_mcp_in_its_own_plugin_folder_is_personal(self):
+        r = subprocess.run([sys.executable, str(BIN), "call", '{"action": "add", "text": "x", "when": "+1h", "context": "c"}'],
+                           cwd=ROOT, capture_output=True, text=True, env=self.env)
+        self.assertIn("(personal)", r.stdout)
 
 
 class Manifests(unittest.TestCase):

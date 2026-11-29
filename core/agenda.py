@@ -11,6 +11,7 @@ Stdlib only.
 import contextlib, contextvars, fcntl, hashlib, json, os, re, secrets, time
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import NamedTuple, Optional
 from zoneinfo import ZoneInfo
 
 SOFT_CAP = 15
@@ -199,6 +200,141 @@ def _fmt(iso):
     return t.strftime("%a %d %b %H:%M")
 
 
+class Scope(NamedTuple):
+    """Which items a call sees. personal: items tied to no project. all: everything. project: one
+    project's items, keyed by its git remote (or its folder when it has none), named for display."""
+    kind: str
+    key: Optional[str] = None
+    name: Optional[str] = None
+
+
+PERSONAL, ALL = Scope("personal"), Scope("all")
+
+
+def _remote_key(url):
+    """A git remote URL as a stable project key: host/path, lowercased, without scheme, user, port
+    or .git, so https and ssh clones of one repo match. Local paths stay paths."""
+    u = url.strip().rstrip("/")
+    u = u[:-4] if u.endswith(".git") else u
+    m = re.match(r"^[a-z][a-z0-9+.-]*://(?:[^@/]*@)?([^/:]+)(?::\d+)?(/.*)?$", u, re.I)
+    if m and not u.lower().startswith("file://"):
+        return (m[1] + (m[2] or "")).lower()
+    m = re.match(r"^(?:[^@/]+@)?([^/:]+):(?!/)(.+)$", u)  # scp form: git@host:owner/repo
+    if m:
+        return f"{m[1]}/{m[2]}".lower()
+    return u[7:] if u.lower().startswith("file://") else u
+
+
+def _git_remote(gitdir):
+    """The origin URL (else the first remote's) from a repo's config, or None."""
+    try:
+        text = (gitdir / "config").read_text(errors="replace")
+    except OSError:
+        return None
+    urls, sec = {}, None
+    for line in text.splitlines():
+        t = line.strip()
+        m = re.match(r'^\[remote\s+"(.*)"\]', t)
+        if t.startswith("["):
+            sec = m[1] if m else None
+        elif sec is not None and re.match(r"^url\s*=", t):
+            urls.setdefault(sec, t.split("=", 1)[1].strip())
+    return urls.get("origin") or next(iter(urls.values()), None)
+
+
+def project_of(path):
+    """The project a working directory belongs to, as a Scope, or PERSONAL for none (home, /, a
+    missing path). In a git repo it is the repo, keyed by its remote so every clone and worktree
+    shares one list (by the main repo's folder when there's no remote); elsewhere the folder."""
+    try:
+        p = Path(os.path.expanduser(str(path))).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return PERSONAL
+    p = p if p.is_dir() else p.parent
+    try:
+        return _project_in(p)
+    except OSError:  # an unreadable .git: the folder is the project
+        return Scope("project", str(p), p.name)
+
+
+def _project_in(p):
+    home = Path.home().resolve()
+    for d in (p, *p.parents):
+        if d == home:
+            break  # a dotfiles repo in ~ doesn't make every folder one project
+        g = d / ".git"
+        if not g.exists():
+            continue
+        gitdir = g
+        if g.is_file():  # worktree or submodule: "gitdir: <path>"
+            m = re.match(r"gitdir:\s*(.+)", g.read_text(errors="replace").strip())
+            gitdir = (d / m[1].strip()).resolve() if m else g
+        common = gitdir
+        with contextlib.suppress(OSError):
+            common = (gitdir / (gitdir / "commondir").read_text().strip()).resolve()
+        url = _git_remote(common)
+        root = common.parent if common.name == ".git" else d
+        if url:
+            name = re.split(r"[/:]", url.rstrip("/"))[-1]
+            return Scope("project", _remote_key(url), name[:-4] if name.endswith(".git") else name)
+        return Scope("project", str(root), root.name)
+    if p == home or p == Path(p.anchor):
+        return PERSONAL
+    return Scope("project", str(p), p.name)
+
+
+def _in(item, scope):
+    if scope.kind == "all":
+        return True
+    pk = item.get("project") if isinstance(item.get("project"), str) else None
+    if scope.kind == "personal":
+        return not pk
+    if pk == scope.key:
+        return True
+    # A project named by hand before any agent worked in it ("clashlens") joins the repo of that name,
+    # and asking by name finds a repo's items.
+    if "/" not in scope.key:
+        return str(item.get("project_name", "")).lower() == scope.key
+    return pk is not None and "/" not in pk and pk == (scope.name or "").lower()
+
+
+def _resolve(value, store):
+    """The `project` argument: all, personal, a path, or a project's name or key."""
+    v = value.strip()
+    if v.lower() == "all":
+        return ALL
+    if v.lower() in ("personal", "none"):
+        return PERSONAL
+    if v.startswith(("/", "~", "file://")) or re.match(r"^[A-Za-z]:[\\/]", v):
+        path = v[7:] if v.startswith("file://") else v
+        if not os.path.exists(os.path.expanduser(path)):
+            raise ValueError(f"project path {v!r} doesn't exist; pass your working directory's absolute path, a project name, personal or all")
+        return project_of(path)
+    known = {}
+    for i in store:
+        if i.get("project") and v.lower() in (i["project"].lower(), str(i.get("project_name", "")).lower()):
+            known[i["project"]] = i.get("project_name") or i["project"]
+    if len(known) > 1:
+        raise ValueError(f"several projects are called {v!r} ({', '.join(known)}); pass one of those keys or a path")
+    if known:
+        k, n = next(iter(known.items()))
+        return Scope("project", k, n)
+    return Scope("project", v.lower(), v)
+
+
+def _label(item):
+    return item.get("project_name") or item.get("project") or "personal"
+
+
+def _counts(items, keep):
+    """'clashlens 2, hermes-agenda 1' for the project items that pass keep(item)."""
+    c = {}
+    for i in items:
+        if i.get("project") and keep(i):
+            c[_label(i)] = c.get(_label(i), 0) + 1
+    return ", ".join(f"{k} {n}" for k, n in sorted(c.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
 def _load():
     """Open items. A missing store is empty; an unreadable one is an error, so nothing overwrites it."""
     f = _open_f()
@@ -224,6 +360,8 @@ def _valid(i):
     if not (isinstance(i, dict) and isinstance(i.get("id"), str) and isinstance(i.get("text"), str)):
         return False
     if not isinstance(i.get("history", []), list) or not isinstance(i.get("stale_alarms", []), list):
+        return False
+    if not all(isinstance(i.get(k, ""), str) for k in ("project", "project_name")):
         return False
     try:
         for k in ("created", "when", "snooze_until"):
@@ -460,15 +598,16 @@ def _budget():
         return 300
 
 
-def _render(items, now, budget=None):
+def _render(items, now, budget=None, label=None, tag=False):
     """Open items, soonest first. Context lines only for items due within DETAIL_HOURS.
-    With a token budget (~4 chars/token), stop early and count what's left."""
+    With a token budget (~4 chars/token), stop early and count what's left. label names the
+    project in the header; tag puts each item's project on its line (the all view)."""
     far = datetime.max.replace(tzinfo=_tz())
     key = lambda i: (datetime.fromisoformat(i["when"]) if i.get("when") else far, i["created"])
     live = [i for i in sorted(items, key=key)
             if not (i.get("snooze_until") and datetime.fromisoformat(i["snooze_until"]) > now)]
     hidden = len(items) - len(live)
-    head = f"[agenda] {len(live)} open"
+    head = f"[agenda] {label + ': ' if label else ''}{len(live)} open"
     head += f", {hidden} snoozed" if hidden else ""
     if len(live) > SOFT_CAP:
         head += f". Over {SOFT_CAP}: tick, drop or merge stale items"
@@ -481,11 +620,11 @@ def _render(items, now, budget=None):
     lines, used, left = [head], len(head), 0
     limit = budget * 4 if budget else None
     for n, it in enumerate(live):
-        tag = "you" if it.get("owner", "me") == "me" else _user()
+        who = "you" if it.get("owner", "me") == "me" else _user()
         w = it.get("when")
         wt = datetime.fromisoformat(w) if w else None
         when = f"{_rel(wt, now)}, {_fmt(w)}" if w else "NO DATE: set one"
-        line = f"- [{it['id']}] {when} | {tag}: {it['text']}"
+        line = f"- [{it['id']}] {when} | {who}: " + (f"({_label(it)}) " if tag else "") + it["text"]
         if it.get("remind_at"):  # also while pending: an alarm created just before a crash is this one
             line += f" | reminder {_fmt(it['remind_at'])}" + (f" #{it['remind_token']}" if it.get("remind_token") else "")
         if not budget or (wt and (wt - now).total_seconds() < DETAIL_HOURS * 3600):
@@ -501,19 +640,28 @@ def _render(items, now, budget=None):
     return "\n".join(lines)
 
 
-def _render_due(items, now, budget):
+def _due_soon(i, now):
+    """Not snoozed, and due within INJECT_HOURS (or overdue)."""
+    if i.get("snooze_until") and datetime.fromisoformat(i["snooze_until"]) > now:
+        return False
+    return bool(i.get("when")) and (datetime.fromisoformat(i["when"]) - now).total_seconds() < INJECT_HOURS * 3600
+
+
+def _render_due(items, now, budget, label=None, others=""):
     """Per-turn view: only what's due within INJECT_HOURS (max INJECT_MAX), one line each,
-    context only for overdue/due-now items. Nothing due -> None."""
+    context only for overdue/due-now items. label names the project shown; others counts what's
+    due in projects (the personal view). Nothing to say -> None."""
     live = [i for i in items if not (i.get("snooze_until") and datetime.fromisoformat(i["snooze_until"]) > now)]
-    due = sorted((i for i in live if i.get("when") and
-                  (datetime.fromisoformat(i["when"]) - now).total_seconds() < INJECT_HOURS * 3600),
+    due = sorted((i for i in live if _due_soon(i, now)),
                  key=lambda i: datetime.fromisoformat(i["when"]))  # by instant: items may carry different offsets
+    tail = f"Also due in projects: {others} (`list` with project=<name>)." if others else ""
     if not due:
-        return None
-    head = (f"[agenda] {len(due)} due within {INJECT_HOURS}h of {len(live)} open "
+        return (f"[agenda] nothing personal due; due within {INJECT_HOURS}h in projects: {others} "
+                "(tool `agenda`: `list` with project=<name>).") if others else None
+    head = (f"[agenda] {label + ': ' if label else ''}{len(due)} due within {INJECT_HOURS}h of {len(live)} open "
             "(tool `agenda`; `list` for the rest). Raise ONE at a natural break, never mid-task; "
             "'later' = snooze +2h:")
-    lines, limit = [head], budget * 4 - 32  # room for the "+N more" line
+    lines, limit = [head], budget * 4 - 32 - len(tail)  # room for the "+N more" and projects lines
     for it in due[:INJECT_MAX]:
         wt = datetime.fromisoformat(it["when"])
         tag = "you" if it.get("owner", "me") == "me" else _user()
@@ -526,7 +674,7 @@ def _render_due(items, now, budget):
     more = len(due) - (len(lines) - 1)
     if more > 0:
         lines.append(f"+{more} more due: `agenda list`")
-    return "\n".join(lines)
+    return "\n".join(lines + ([tail] if tail else []))
 
 
 CLEARED = "[agenda] nothing due now: the items shown earlier were closed, snoozed or moved."
@@ -544,16 +692,21 @@ def _read_seen():
             and not isinstance(v["t"], bool) and 0 <= v["t"] < 1e11}
 
 
-def due_now(session_id=None, first_turn=False):
-    """The per-turn due list. Returns (text, fresh), or (None, False) when there's nothing to say.
+def due_now(session_id=None, first_turn=False, scope=PERSONAL):
+    """The per-turn due list for scope: a project shows only its own items; personal shows items
+    tied to no project plus a count of what's due in projects.
+    Returns (text, fresh), or (None, False) when there's nothing to say.
     With a session_id: when this chat saw the same list within the hour, text is a one-line
     "unchanged" reminder and fresh is False; when a list it saw has emptied, text says so once.
     Without one: the full list whenever something is due, always fresh."""
     try:
-        items = [i for i in _load() if not i.get("status")]  # closed items waiting for the archive don't count
+        store = [i for i in _load() if not i.get("status")]  # closed items waiting for the archive don't count
     except (StoreError, OSError):
         return None, False
-    body = _render_due(items, _now(), _budget()) if items else None
+    at = _now()
+    items = [i for i in store if _in(i, scope)]
+    others = _counts(store, lambda i: _due_soon(i, at)) if scope.kind == "personal" else ""
+    body = _render_due(items, at, _budget(), scope.name, others) if items or others else None
     if not session_id:
         return (body, True) if body else (None, False)
     sid, h = str(session_id), hashlib.sha1(body.encode()).hexdigest()[:10] if body else "empty"
@@ -600,7 +753,7 @@ def _clean(args):
     """Validate tool arguments at the boundary: known action, string fields, trimmed, empty means absent."""
     if not isinstance(args, dict):
         raise ValueError("arguments must be an object")
-    props = SCHEMA["parameters"]["properties"]
+    props = _SCHEMA["parameters"]["properties"]
     out = {}
     for k, v in args.items():
         if v is None or k not in props:
@@ -645,18 +798,19 @@ def _adopt(store):
     return ""
 
 
-def handle(args, **_):
-    """The `agenda` tool. Returns a short text result for the model."""
+def handle(args, scope=None, **_):
+    """The `agenda` tool. Returns a short text result for the model. scope is the caller's default
+    view (a coding agent's project); None is personal. A `project` argument overrides it."""
     start = time.monotonic()
     try:
         args = _clean(args)
         write = args["action"] not in READS
         with _lock(write=write, timeout=LOCK_WAIT):
             if not write:
-                return _handle(args)
+                return _handle(args, scope or PERSONAL)
             token = _call.set(_Call(start + CALL_BUDGET))
             try:
-                return _handle(args)
+                return _handle(args, scope or PERSONAL)
             finally:
                 _call.reset(token)
     except (ValueError, StoreError, StoreBusy) as e:
@@ -665,13 +819,22 @@ def handle(args, **_):
         return f"error: can't use the agenda store at {_dir()}: {e.strerror or e}"
 
 
-def _handle(args):
+def _handle(args, scope):
     a = args["action"]
     store, now, pre = _load(), _now(), ""
     if a not in READS:
         pre = _adopt(store)
         pre = "; ".join(x for x in (pre, _settle(store)) if x)  # finish what an interrupted call left
     items = [i for i in store if not i.get("status")]
+    asked = _resolve(args["project"], items) if args.get("project") else None
+    if asked == ALL and a in ("add", "edit"):
+        return "error: `project` all is only for list and search; pass a project, personal or a path"
+    view = asked or scope
+
+    def place(it, sc):
+        it.pop("project", None), it.pop("project_name", None)
+        if sc.kind == "project":
+            it.update(project=sc.key, project_name=sc.name)
 
     def find(i):
         hits = [x for x in items if x["id"] == i]
@@ -687,11 +850,16 @@ def _handle(args):
         if a == "list":
             waiting = sum(1 for i in store if i.get("status"))
             tail = f"\n({waiting} closed item(s) waiting to move to the archive; `search` finds them)" if waiting else ""
-            if not items:
-                return "agenda empty" + tail
+            shown = [i for i in items if _in(i, view)]
+            rest = len(items) - len(shown)
+            if view.kind == "personal" and rest:  # a project's view says nothing of other lists: no bloat, no detours
+                tail = f"\nProjects: {_counts(items, lambda i: True)} open (`list` with project=<name>, or all)" + tail
+            name = view.name if view.kind == "project" else None
+            if not shown:
+                return f"agenda empty{' for ' + name if name else ''}" + tail
             sn = [f"- [{i['id']}] snoozed until {_fmt(i['snooze_until'])} | {i['text']}"
-                  for i in items if i.get("snooze_until") and datetime.fromisoformat(i["snooze_until"]) > now]
-            return _render(items, now) + ("\nSnoozed:\n" + "\n".join(sn) if sn else "") + tail
+                  for i in shown if i.get("snooze_until") and datetime.fromisoformat(i["snooze_until"]) > now]
+            return _render(shown, now, label=name, tag=view.kind == "all") + ("\nSnoozed:\n" + "\n".join(sn) if sn else "") + tail
         if a in ("add", "edit") and _too_long(args):
             return _too_long(args)
         if a == "add":
@@ -704,6 +872,7 @@ def _handle(args):
                   "created": now.isoformat(timespec="minutes"),
                   "when": _parse_when(args["when"]).isoformat(timespec="minutes"),
                   "context": args["context"]}
+            place(it, view)
             _log(it, "added", f"when {_fmt(it['when'])}")
             store.append(it)
             wid, note = None, ""
@@ -713,7 +882,8 @@ def _handle(args):
                 _save(store)  # the item and its planned reminder are on disk before the alarm exists
                 wid, note = _set_alarm(it, remind, "reminder", prev)
             after = _commit(store, wid)
-            return f"added [{it['id']}]" + (f", wake {_short(wid)}" if wid else "") + joined(pre, note, after)
+            where = f" to {view.name}" if view.kind == "project" else " (personal)"
+            return f"added [{it['id']}]{where}" + (f", wake {_short(wid)}" if wid else "") + joined(pre, note, after)
         if a in ("done", "drop"):
             it = find(args.get("id"))
             if not it:
@@ -742,7 +912,9 @@ def _handle(args):
                     it[k] = args[k]
             if args.get("when"):
                 it["when"] = _parse_when(args["when"]).isoformat(timespec="minutes")
-            _log(it, "edited", ", ".join(k for k in ("text", "owner", "context", "when", "remind_at") if args.get(k)))
+            if asked:
+                place(it, asked)
+            _log(it, "edited", ", ".join(k for k in ("text", "owner", "context", "when", "remind_at", "project") if args.get(k)))
             wid, note = None, ""
             if args.get("remind_at"):
                 remind = _parse_when(args["remind_at"])
@@ -756,10 +928,13 @@ def _handle(args):
             seen_uids = {r.get("uid") for r in recs if r.get("uid")}
             recs += [i for i in store if i.get("status") and i.get("uid") not in seen_uids]  # closed, archive pending
             for r in recs:
+                if asked and not _in(r, asked):
+                    continue
                 if q in json.dumps(r, ensure_ascii=False).lower():
                     try:
                         hist = "; ".join(f"{_fmt(t)} {act}{' ' + d if d else ''}" for t, act, d in r.get("history", []))
-                        out.append(f"[{r['id']}] {r.get('status', '?')}: {r['text']}\n    {hist or 'added ' + _fmt(r['created'])}"
+                        where = f" ({_label(r)})" if r.get("project") else ""
+                        out.append(f"[{r['id']}] {r.get('status', '?')}{where}: {r['text']}\n    {hist or 'added ' + _fmt(r['created'])}"
                                    + (f"\n    outcome: {r['note']}" if r.get("note") else ""))
                     except (KeyError, TypeError, ValueError):
                         continue  # a damaged record: skip it, keep searching
@@ -768,10 +943,35 @@ def _handle(args):
         return f"error: {e}"
 
 
-SCHEMA = {
+UNKNOWN = Scope("unknown")  # a coding agent whose tool can't tell which project it's in
+
+
+def _project_help(coding, here):
+    if not coding:
+        return ("Items can belong to a code project (coding agents file them under the repo they work in). You see "
+                "personal items and a count per project; pass `project` (a name, or all) to see or add to a project's list. ")
+    if here == UNKNOWN:
+        return ("Items belong to the project you work in (its git repo) and you see only that project's items. This agent "
+                "doesn't tell the tool where you are, so pass `project` = the absolute path of your working directory on "
+                "every call; `personal` for something not tied to code, `all` to list everything. ")
+    where = f", here {here.name}," if here and here.kind == "project" else (
+        "; here there's none, so items are personal" if here == PERSONAL else "")
+    return (f"Items belong to the project you work in (its git repo){where} and you see only that project's items; "
+            "don't pass `project` for it. `project` picks another list: a path or name, `personal`, or `all` to list everything. ")
+
+
+def schema(coding=False, here=None):
+    """The tool schema. coding: for coding agents, which work inside a project. here: the project the
+    tool detected (a Scope), UNKNOWN when it can't tell, None when it will know only per call."""
+    out = json.loads(json.dumps(_SCHEMA))
+    out["description"] = out["description"].replace("{projects}", _project_help(coding, here))
+    return out
+
+
+_SCHEMA = {
     "name": "agenda",
     "description": (
-        "Your running todo list, kept across sessions. Some agents show you items due within 24h automatically; otherwise call `list` at the start of a session. Add anything you owe the user or are waiting on them for. "
+        "Your running todo list, kept across sessions. Some agents show you items due within 24h automatically; otherwise call `list` at the start of a session. Add anything you owe the user or are waiting on them for. {projects}"
         "Every item needs `when` (today, tomorrow, this week, a date or a time: when it must happen or be looked at) "
         "and `context` (why it matters, where it came from, the next step). Items are raised in conversation when due, not by alarms. Security alerts (sign-ins, password or recovery changes) and money at risk are never agenda items: tell the user right away. "
         "Use remind_at ONLY for hard deadlines that must fire even if the user is silent (flight check-in, a renewal cutoff, a timed job of yours); it only works where alarms are available, and the result says when it wasn't set. "
@@ -790,5 +990,7 @@ SCHEMA = {
         "until": {"type": "string", "description": "snooze: hide until this time (default +2h); no alarm"},
         "note": {"type": "string", "description": "done/drop: outcome, kept in the archive"},
         "query": {"type": "string", "description": "search: text to find in the archive"},
+        "project": {"type": "string", "description": "which list: a working directory path, a project name, personal or all (list/search). On edit, moves the item"},
     }, "required": ["action"]},
 }
+SCHEMA = schema()
