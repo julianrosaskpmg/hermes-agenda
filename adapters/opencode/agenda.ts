@@ -1,5 +1,5 @@
-// Agenda, OpenCode (v2) adapter: adds the per-turn due list to the system prompt.
-// The `agenda` tool comes from the MCP server (bin/agenda mcp); see the README for the opencode.json entry.
+// Agenda, OpenCode (v2) adapter. Install: `opencode plugin add github:zzzubair/hermes-agenda`.
+// Registers the `agenda` MCP server (bin/agenda mcp) and adds the due list to the system prompt.
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -14,8 +14,11 @@ function due(): Promise<string> {
 export default {
   id: "agenda",
   async setup(ctx: any) {
-    // The system prompt is rebuilt for every model request, so this sends the full list each time.
-    // It only changes when the list does, so the prompt cache holds.
+    await ctx.mcp.transform((editor: any) => {
+      editor.set("agenda", { type: "local", command: [BIN, "mcp"] });
+    });
+    // The system prompt is rebuilt for every model request, so the full list goes each time;
+    // it only changes when the list does, so the prompt cache holds.
     await ctx.session.hook("context", async (input: any) => {
       const text = await due();
       if (text) input.system.push({ type: "text", text });

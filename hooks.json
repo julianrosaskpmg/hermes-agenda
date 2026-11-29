@@ -1,0 +1,7 @@
+{
+  "agenda": {
+    "PreInvocation": [
+      { "type": "command", "command": "./bin/agenda hook agy", "timeout": 10 }
+    ]
+  }
+}

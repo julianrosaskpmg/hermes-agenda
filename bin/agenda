@@ -2,7 +2,8 @@
 """Agenda for agents other than Hermes: the same core, run from the command line.
 
   agenda mcp                      stdio MCP server with the `agenda` tool (any MCP client)
-  agenda hook claude|codex|agy    per-turn hook: reads the hook JSON on stdin, prints that agent's reply
+  agenda hook claude|codex|agy|copilot|cursor
+                                  per-turn hook: reads the hook JSON on stdin, prints that agent's reply
   agenda hook text [SESSION]      plain due list for TS adapters (Pi, OpenCode); no SESSION = always full
   agenda schema | call '<json>'   the tool's JSON schema, and one tool call, for TS adapters
   agenda list | search <query>    plain CLI; also add, done, drop, snooze, edit
@@ -87,8 +88,15 @@ def hook(host, session=None):
         text, fresh = core.due_now(data.get("conversationId") or "cli")
         steps = [{"systemMessage": {"systemMessage": text}}] if text and fresh else []
         print(json.dumps({"injectSteps": steps} if steps else {}))
+    elif host == "copilot":  # userPromptTransformed: the reply replaces the transformed prompt, so keep all of it
+        text, fresh = core.due_now(data.get("sessionId") or "cli")
+        prompt = data.get("transformedPrompt") or data.get("prompt") or ""
+        print(json.dumps({"modifiedTransformedPrompt": f"{prompt}\n\n{text}"} if text and fresh else {}))
+    elif host == "cursor":  # sessionStart only: Cursor has no per-prompt hook that can add context
+        text, _ = core.due_now(data.get("session_id") or data.get("conversation_id") or "cli", first_turn=True)
+        print(json.dumps({"additional_context": text} if text else {}))
     else:
-        sys.exit(f"agenda: unknown hook host {host!r} (claude, codex, agy, text)")
+        sys.exit(f"agenda: unknown hook host {host!r} (claude, codex, agy, copilot, cursor, text)")
 
 
 POSITIONAL = {"add": "text", "edit": "id", "done": "id", "drop": "id", "snooze": "id", "search": "query"}

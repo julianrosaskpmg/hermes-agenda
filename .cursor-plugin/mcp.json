@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "agenda": { "command": "${CURSOR_PLUGIN_ROOT}/bin/agenda", "args": ["mcp"], "cwd": "${CURSOR_PLUGIN_ROOT}" }
+  }
+}
