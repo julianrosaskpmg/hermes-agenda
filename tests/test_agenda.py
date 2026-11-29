@@ -126,6 +126,24 @@ class StoreSafety(Store):
         self.assertEqual([r["text"] for r in self.core._records()], ["first", "second"])
         self.assertEqual(self.items(), [])
 
+    def test_interrupted_legacy_close_is_not_closed_twice(self):
+        t = datetime.now(timezone.utc).isoformat(timespec="minutes")
+        self.dir.mkdir(parents=True)
+        item = self.legacy("abcd", "shipped", t)
+        rec = {**item, "status": "done", "closed": t, "note": "shipped", "history": item["history"] + [[t, "done", "shipped"]]}
+        (self.dir / "archive.jsonl").write_text(json.dumps(rec) + "\n")  # 1.0 appended, then died
+        (self.dir / "open.json").write_text(json.dumps([item]))
+        self.assertTrue(self.core.handle({"action": "drop", "id": "abcd", "note": "cancelled"}).startswith("no open item"))
+        self.assertEqual([r["note"] for r in self.core._records()], ["shipped"])
+
+    def test_close_waiting_for_the_archive_is_searchable(self):
+        iid = self.add("pending close")
+        items = self.items()
+        items[0].update(status="done", closed=items[0]["created"], note="outcome here")
+        (self.dir / "open.json").write_text(json.dumps(items))
+        self.assertIn("outcome here", self.core.handle({"action": "search", "query": "pending"}))
+        self.assertIn("waiting to move to the archive", self.core.handle({"action": "list"}))
+
     def test_close_committed_before_a_crash_is_final_and_finishes_later(self):
         iid = self.add("shipped item")
         items = self.items()
@@ -163,8 +181,9 @@ class StoreSafety(Store):
 
     def test_bad_seen_entries_are_ignored(self):
         self.add()
-        (self.dir / "seen.json").write_text('{"s": 5, "t": {"h": 1}}')
-        r = self.run_bin("hook", "text", "s")
+        h = self.core.hashlib.sha1(self.core.due_now()[0].encode()).hexdigest()[:10]
+        (self.dir / "seen.json").write_text('{"s": 5, "t": {"h": 1}, "u": {"h": "%s", "t": 1%s}}' % (h, "0" * 400))
+        r = self.run_bin("hook", "text", "u")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("[agenda]", r.stdout)
 
@@ -248,13 +267,41 @@ class Alarms(Store):
         self.assertNotIn("wake_id", rec)
         self.assertEqual(alarms.cancelled, ["w1", "w1", "w2"])
 
-    def test_alarm_is_taken_back_when_the_save_fails(self):
+    def failing_save_after(self, n):
+        real, calls = self.core._save, []
+        def save(items):
+            calls.append(1)
+            if len(calls) > n:
+                raise OSError(28, "No space left on device")
+            real(items)
+        return mock.patch.object(self.core, "_save", side_effect=save)
+
+    def test_no_alarm_is_set_when_the_item_cannot_be_saved(self):
         alarms = FakeAlarms()
         self.core.configure(alarms=alarms)
-        with mock.patch.object(self.core, "_save", side_effect=OSError(28, "No space left on device")):
+        with self.failing_save_after(0):
+            out = self.core.handle({"action": "add", "text": "x", "when": "+1h", "context": "c", "remind_at": "+30m"})
+        self.assertTrue(out.startswith("error:"))
+        self.assertEqual(alarms.n, 0)
+
+    def test_alarm_is_taken_back_when_its_id_cannot_be_saved(self):
+        alarms = FakeAlarms()
+        self.core.configure(alarms=alarms)
+        with self.failing_save_after(1):
             out = self.core.handle({"action": "add", "text": "x", "when": "+1h", "context": "c", "remind_at": "+30m"})
         self.assertTrue(out.startswith("error:"))
         self.assertEqual(alarms.cancelled, ["w1"])
+        self.assertEqual(self.items()[0]["text"], "x")  # the item itself was saved first
+
+    def test_alarm_prompt_says_to_check_the_agenda_first(self):
+        prompts = []
+        class Recorder(FakeAlarms):
+            def set(self, when, prompt):
+                prompts.append(prompt)
+                return super().set(when, prompt)
+        self.core.configure(alarms=Recorder())
+        iid = self.add(remind_at="+30m")
+        self.assertIn(f"if [{iid}] is no longer open, do nothing", prompts[0])
 
     def test_close_and_snooze_cancel_nothing_until_saved(self):
         alarms = FakeAlarms()
@@ -268,7 +315,7 @@ class Alarms(Store):
 
     def test_failed_take_back_names_the_alarm(self):
         self.core.configure(alarms=FakeAlarms(cancel_error="exit 1"))
-        with mock.patch.object(self.core, "_save", side_effect=OSError(28, "No space left on device")):
+        with self.failing_save_after(1):
             out = self.core.handle({"action": "add", "text": "x", "when": "+1h", "context": "c", "remind_at": "+30m"})
         self.assertIn("w1", out)
         self.assertIn("by hand", out)
@@ -277,13 +324,7 @@ class Alarms(Store):
         alarms = FakeAlarms()
         self.core.configure(alarms=alarms)
         iid = self.add(remind_at="+30m")
-        real, calls = self.core._save, []
-        def flaky(items):
-            calls.append(1)
-            if len(calls) > 1:
-                raise OSError(28, "No space left on device")
-            real(items)
-        with mock.patch.object(self.core, "_save", side_effect=flaky):
+        with self.failing_save_after(2):  # the edit and the new alarm id are saved; tidying up isn't
             out = self.core.handle({"action": "edit", "id": iid, "text": "new", "remind_at": "+1h"})
         self.assertTrue(out.startswith("edited"), out)
         self.assertIn("next change", out)
@@ -314,6 +355,24 @@ class Alarms(Store):
         lines = log.read_text().splitlines()
         self.assertTrue(lines[0].startswith("-p default wake cancel"), lines)
         self.assertTrue(lines[1].startswith("wake cancel"), lines)
+
+    def test_untagged_alarm_is_looked_for_in_every_profile(self):
+        spec = importlib.util.spec_from_file_location("ha", ROOT / "core" / "hermes_alarms.py")
+        ha = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ha)
+        root = Path(self.tmp.name) / "hroot"
+        (root / "profiles" / "work").mkdir(parents=True)
+        (root / "profiles" / "work" / "config.yaml").write_text("{}")
+        log = Path(self.tmp.name) / "u.log"
+        env = self.fake_hermes(f'echo "$HERMES_HOME" >> {log}\n'
+                               f'[ "$HERMES_HOME" = "{root}/profiles/work" ] && echo cancelled || echo "no such wake"\n')
+        with mock.patch.dict(os.environ, env):
+            a = ha.HermesAlarms(home=lambda: str(root), cancel_only=True)
+            self.assertIsNone(a.cancel("0123456789ab"))
+            self.assertEqual(log.read_text().split(), [str(root), f"{root}/profiles/work"])
+        env = self.fake_hermes("echo 'wake is not a hermes command' >&2; exit 1\n")
+        with mock.patch.dict(os.environ, env):
+            self.assertIsNotNone(a.cancel("0123456789ab"))  # can't confirm: keep the id
 
     def test_reschedule_with_reminders_off_says_the_old_alarm_stands(self):
         alarms = FakeAlarms()

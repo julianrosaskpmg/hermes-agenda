@@ -283,10 +283,15 @@ def _cancel(item):
 
 def _set_alarm(item, when, why):
     """Set a new alarm for the item and retire the one it replaces. If no new alarm is set, the old
-    one stays. Returns (new alarm id or None, note for the model)."""
+    one stays. Returns (new alarm id or None, note for the model).
+
+    Callers save the item before this, so an alarm never exists for an item that isn't on disk; and
+    every alarm prompt says to do nothing unless the item is still open. An alarm whose id is lost
+    (the process dies between setting it and saving the id) can then only remind about an open item."""
     try:
-        wid, note = _alarms.set(when, f"Agenda [{item['id']}] {why}: {item['text']}. "
-                                      f"Check it, then act or message {_user()}; update the agenda.")
+        wid, note = _alarms.set(when, f"Agenda [{item['id']}] {why}: {item['text']}. First check the agenda: "
+                                      f"if [{item['id']}] is no longer open, do nothing. Otherwise act or "
+                                      f"message {_user()}, and update the agenda.")
     except Exception:
         wid, note = None, "reminder not set: the reminder backend failed"
     if not wid:
@@ -432,7 +437,8 @@ def _read_seen():
     if not isinstance(seen, dict):
         return {}
     return {k: v for k, v in seen.items()
-            if isinstance(v, dict) and isinstance(v.get("t"), (int, float)) and isinstance(v.get("h"), str)}
+            if isinstance(v, dict) and isinstance(v.get("h"), str) and isinstance(v.get("t"), (int, float))
+            and not isinstance(v["t"], bool) and 0 <= v["t"] < 1e11}
 
 
 def due_now(session_id=None, first_turn=False):
@@ -510,30 +516,54 @@ def _clean(args):
     return out
 
 
+def _adopt(store):
+    """Give items from before 1.1 a uid before anything can close them. An old item that's already
+    in the archive under the same id, creation time and text was closed by a 1.0 run that died
+    before saving open.json: finish that close instead of letting it be closed a second time."""
+    legacy = [i for i in store if not i.get("uid")]
+    if not legacy:
+        return ""
+    archived = {(r.get("id"), r.get("created"), r.get("text")) for r in _records() if not r.get("uid")}
+    gone = [i for i in legacy if (i["id"], i.get("created"), i["text"]) in archived]
+    for i in legacy:
+        i["uid"] = secrets.token_hex(8)
+    if gone:
+        store[:] = [i for i in store if i not in gone]
+        _save(store)
+        return "; ".join(f"[{i['id']}] was already archived by an earlier close; took it off the open list" for i in gone)
+    return ""
+
+
 def handle(args, **_):
     """The `agenda` tool. Returns a short text result for the model."""
     global _deadline
-    _deadline = time.monotonic() + CALL_BUDGET
-    _tried.clear()
+    start = time.monotonic()
     try:
         args = _clean(args)
-        with _lock(write=args["action"] not in READS, timeout=LOCK_WAIT):
-            return _handle(args)
+        write = args["action"] not in READS
+        with _lock(write=write, timeout=LOCK_WAIT):
+            if not write:
+                return _handle(args)
+            # Set only while holding the store lock, so overlapping calls in one process can't reset it.
+            _deadline = start + CALL_BUDGET
+            _tried.clear()
+            try:
+                return _handle(args)
+            finally:
+                _deadline = float("inf")
+                _tried.clear()
     except (ValueError, StoreError, StoreBusy) as e:
         return f"error: {e}"
     except OSError as e:
         return f"error: can't use the agenda store at {_dir()}: {e.strerror or e}"
-    finally:
-        _deadline = float("inf")
 
 
 def _handle(args):
     a = args["action"]
     store, now, pre = _load(), _now(), ""
     if a not in READS:
-        for i in store:
-            i.setdefault("uid", secrets.token_hex(8))  # items from before 1.1: an identity before any close
-        pre = _settle(store)  # finish what an interrupted call left: alarm cancels, archive moves
+        pre = _adopt(store)
+        pre = "; ".join(x for x in (pre, _settle(store)) if x)  # finish what an interrupted call left
     items = [i for i in store if not i.get("status")]
 
     def find(i):
@@ -548,11 +578,13 @@ def _handle(args):
 
     try:
         if a == "list":
+            waiting = sum(1 for i in store if i.get("status"))
+            tail = f"\n({waiting} closed item(s) waiting to move to the archive; `search` finds them)" if waiting else ""
             if not items:
-                return "agenda empty"
+                return "agenda empty" + tail
             sn = [f"- [{i['id']}] snoozed until {_fmt(i['snooze_until'])} | {i['text']}"
                   for i in items if i.get("snooze_until") and datetime.fromisoformat(i["snooze_until"]) > now]
-            return _render(items, now) + ("\nSnoozed:\n" + "\n".join(sn) if sn else "")
+            return _render(items, now) + ("\nSnoozed:\n" + "\n".join(sn) if sn else "") + tail
         if a in ("add", "edit") and _too_long(args):
             return _too_long(args)
         if a == "add":
@@ -566,8 +598,12 @@ def _handle(args):
                   "when": _parse_when(args["when"]).isoformat(timespec="minutes"),
                   "context": args["context"]}
             _log(it, "added", f"when {_fmt(it['when'])}")
-            wid, note = _set_alarm(it, _parse_when(args["remind_at"]), "reminder") if args.get("remind_at") else (None, "")
             store.append(it)
+            wid, note = None, ""
+            if args.get("remind_at"):
+                remind = _parse_when(args["remind_at"])
+                _save(store)  # the item is on disk before its alarm exists
+                wid, note = _set_alarm(it, remind, "reminder")
             after = _commit(store, wid)
             return f"added [{it['id']}]" + (f", wake {_short(wid)}" if wid else "") + joined(pre, note, after)
         if a in ("done", "drop"):
@@ -598,12 +634,19 @@ def _handle(args):
                     it[k] = args[k]
             if args.get("when"):
                 it["when"] = _parse_when(args["when"]).isoformat(timespec="minutes")
-            wid, note = _set_alarm(it, _parse_when(args["remind_at"]), "reminder") if args.get("remind_at") else (None, "")
             _log(it, "edited", ", ".join(k for k in ("text", "owner", "context", "when", "remind_at") if args.get(k)))
+            wid, note = None, ""
+            if args.get("remind_at"):
+                remind = _parse_when(args["remind_at"])
+                _save(store)  # the edit is on disk before the new alarm exists
+                wid, note = _set_alarm(it, remind, "reminder")
             return f"edited [{it['id']}]" + joined(pre, note, _commit(store, wid))
         if a == "search":
             q, out = (args.get("query") or "").lower(), []
-            for r in _records():
+            recs = list(_records())
+            seen_uids = {r.get("uid") for r in recs if r.get("uid")}
+            recs += [i for i in store if i.get("status") and i.get("uid") not in seen_uids]  # closed, archive pending
+            for r in recs:
                 if q in json.dumps(r, ensure_ascii=False).lower():
                     try:
                         hist = "; ".join(f"{_fmt(t)} {act}{' ' + d if d else ''}" for t, act, d in r.get("history", []))

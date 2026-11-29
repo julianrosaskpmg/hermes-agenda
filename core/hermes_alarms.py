@@ -54,15 +54,19 @@ class HermesAlarms:
             wid = None
         return (f"{wid}@{home}", "") if wid else (None, "reminder not set: the reminder backend did not confirm it")
 
-    def cancel(self, wid):
-        """Whatever the backend is now, an alarm for a closed item must go. Returns None only when the
-        backend says it's gone (cancelled now, or already fired or removed), else a short reason."""
-        alarm, _, home = str(wid).partition("@")
-        cron = alarm.startswith("cron:")
-        job = alarm[5:] if cron else alarm
+    def _homes(self):
+        """Every Hermes profile home on this machine: the root and each profiles/<name> with a config."""
+        home = Path(str(self.home()))
+        root = home.parent.parent if home.parent.name == "profiles" else home
+        named = sorted(p for p in (root / "profiles").glob("*") if (p / "config.yaml").exists()) \
+            if (root / "profiles").is_dir() else []
+        return [str(h) for h in dict.fromkeys([home, root, *named])]
+
+    def _cancel_in(self, job, cron, home):
+        """'gone', or a reason the alarm may still be there."""
         argv = ["hermes", "cron", "remove", job] if cron else ["hermes", "wake", "cancel", job]
         try:
-            r = self._run(argv, home or None)
+            r = self._run(argv, home)
         except FileNotFoundError:
             return "the hermes command isn't on PATH"
         except subprocess.TimeoutExpired:
@@ -71,8 +75,29 @@ class HermesAlarms:
             return str(e) or type(e).__name__
         out = (r.stdout + r.stderr).strip()
         if cron:
-            if r.returncode == 0 or f"'{job}' not found" in out:  # removed, or already ran and was cleaned up
-                return None
-        elif (r.stdout.strip().splitlines() or [""])[-1].strip().lower() in ("cancelled", "no such wake"):
-            return None
+            if r.returncode == 0:
+                return "gone"
+            if f"'{job}' not found" in out:
+                return "missing"
+        else:
+            last = (r.stdout.strip().splitlines() or [""])[-1].strip().lower()
+            if last in ("cancelled", "no such wake"):
+                return "gone" if last == "cancelled" else "missing"
         return out.splitlines()[-1][:160] if out else f"exit {r.returncode}"
+
+    def cancel(self, wid):
+        """Whatever the backend is now, an alarm for a closed item must go. Returns None only when the
+        backend says it's gone (cancelled now, or already fired or removed), else a short reason.
+        Ids from before 1.1 don't say which profile set them, so every profile is asked, and the id
+        only counts as gone when one cancels it or all of them answer that it's missing."""
+        alarm, _, home = str(wid).partition("@")
+        cron = alarm.startswith("cron:")
+        job = alarm[5:] if cron else alarm
+        errors = []
+        for h in [home] if home else self._homes():
+            res = self._cancel_in(job, cron, h)
+            if res == "gone" or (res == "missing" and home):
+                return None
+            if res != "missing":
+                errors.append(res)
+        return errors[0] if errors else None

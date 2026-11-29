@@ -56,11 +56,11 @@ Notes:
 - Cursor runs hooks from marketplace plugins only with "Include third-party plugins, skills and other configs" turned on.
 - Antigravity installs from a local folder because its marketplaces are curated.
 - Cursor and Kiro have not been tested live yet.
-- Only Hermes can set alarms (`remind_at`). In the other agents, items still come up when due, and closing an item cancels any alarm Hermes set for it. If that cancel fails, the tool says so and the alarm id stays on the item.
+- Only Hermes can set alarms (`remind_at`). In the other agents, items still come up when due, and closing an item cancels any alarm Hermes set for it. If that cancel fails, the tool says so and the alarm id is kept. Every alarm tells Hermes to check the agenda first and do nothing if the item is closed, so one that couldn't be cancelled stays quiet.
 
 **Any other MCP client** can run `bin/agenda mcp` from a clone for the tool. From a shell: `bin/agenda list`, `bin/agenda add "text" --when tomorrow --context "why"`, `bin/agenda done <id>`.
 
-Outside Hermes, settings come from environment variables: `AGENDA_DIR` (the store; default `$HERMES_HOME/agenda`, else `~/.hermes/agenda`), `AGENDA_USER_NAME`, `AGENDA_TIMEZONE` and `AGENDA_MAX_TOKENS`. An alarm is always cancelled in the Hermes profile that set it, whatever `AGENDA_DIR` says. Some agents don't pass your shell's environment to plugins (Codex, and OpenCode's background server), so those use the default store unless the variable is set where the agent starts. The store is shared per machine; agents on different machines each have their own.
+Outside Hermes, settings come from environment variables: `AGENDA_DIR` (the store; default `$HERMES_HOME/agenda`, else `~/.hermes/agenda`), `AGENDA_USER_NAME`, `AGENDA_TIMEZONE` and `AGENDA_MAX_TOKENS`. Alarms set by 1.1 or later are cancelled in the Hermes profile that set them, whatever `AGENDA_DIR` says; older alarm ids are looked for in every profile. Some agents don't pass your shell's environment to plugins (Codex, and OpenCode's background server), so those use the default store unless the variable is set where the agent starts. The store is shared per machine; agents on different machines each have their own.
 
 ## What it does
 
