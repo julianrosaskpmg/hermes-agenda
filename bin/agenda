@@ -47,7 +47,7 @@ VERSION = "1.1.0"
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")  # MCP revisions this server speaks
 
 
-def _rpc(msg, tool):
+def _rpc(msg, tool, state):
     """One JSON-RPC message -> its reply, or None for notifications and stray replies."""
     def error(code, text, mid=None):
         return {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": text}}
@@ -62,11 +62,14 @@ def _rpc(msg, tool):
         return error(-32600, "invalid request", mid if good_id else None)
     if "id" not in msg:
         return None  # notification
-    method, params = msg["method"], msg.get("params") if isinstance(msg.get("params"), dict) else {}
+    if "params" in msg and not isinstance(msg["params"], dict):
+        return error(-32602, "params must be an object", mid)
+    method, params = msg["method"], msg.get("params") or {}
     try:
         if method == "initialize":
             asked = params.get("protocolVersion")
-            result = {"protocolVersion": asked if asked in PROTOCOLS else PROTOCOLS[0],
+            state["version"] = asked if asked in PROTOCOLS else PROTOCOLS[0]
+            result = {"protocolVersion": state["version"],
                       "capabilities": {"tools": {}}, "serverInfo": {"name": "agenda", "version": VERSION}}
         elif method == "ping":
             result = {}
@@ -85,9 +88,11 @@ def _rpc(msg, tool):
 
 
 def mcp():
-    """Minimal MCP over stdio (newline-delimited JSON-RPC, batches included): initialize, ping,
-    tools/list, tools/call. A bad message gets a JSON-RPC error and the server keeps reading."""
+    """Minimal MCP over stdio (newline-delimited JSON-RPC): initialize, ping, tools/list, tools/call.
+    Batches only under 2025-03-26, the one revision that has them. A bad message gets a JSON-RPC
+    error and the server keeps reading."""
     tool = {"name": "agenda", "description": core.SCHEMA["description"], "inputSchema": core.SCHEMA["parameters"]}
+    state = {"version": None}
     for line in sys.stdin:
         if not line.strip():
             continue
@@ -97,10 +102,13 @@ def mcp():
             reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
         else:
             if isinstance(msg, list):
-                reply = [r for r in (_rpc(m, tool) for m in msg) if r] if msg else \
-                    {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "empty batch"}}
+                if msg and state["version"] == "2025-03-26":
+                    reply = [r for r in (_rpc(m, tool, state) for m in msg) if r]
+                else:
+                    reply = {"jsonrpc": "2.0", "id": None,
+                             "error": {"code": -32600, "message": "batches aren't part of this protocol revision"}}
             else:
-                reply = _rpc(msg, tool)
+                reply = _rpc(msg, tool, state)
         if reply:
             print(json.dumps(reply), flush=True)
 

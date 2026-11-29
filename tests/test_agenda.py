@@ -105,11 +105,68 @@ class StoreSafety(Store):
         iid = self.add("old text")
         with mock.patch.object(self.core, "_save", side_effect=OSError(28, "No space left on device")):
             self.assertTrue(self.core.handle({"action": "done", "id": iid}).startswith("error:"))
-        self.assertFalse((self.dir / "archive.jsonl").read_text().strip())
+        self.assertFalse((self.dir / "archive.jsonl").exists())
         self.core.handle({"action": "edit", "id": iid, "text": "new text"})
         self.core.handle({"action": "drop", "id": iid, "note": "moot"})
         recs = [json.loads(l) for l in (self.dir / "archive.jsonl").read_text().splitlines()]
         self.assertEqual([(r["text"], r["status"]) for r in recs], [("new text", "dropped")])
+
+    def legacy(self, iid, text, created):
+        return {"id": iid, "text": text, "owner": "me", "created": created, "when": created, "context": "c",
+                "history": [[created, "added", ""]]}
+
+    def test_legacy_item_with_a_reused_id_is_still_archived(self):
+        t = datetime.now(timezone.utc).isoformat(timespec="minutes")
+        self.dir.mkdir(parents=True)
+        old = {**self.legacy("aaaa", "first", t), "status": "done", "closed": t, "note": ""}
+        old["history"].append([t, "done", ""])
+        (self.dir / "archive.jsonl").write_text(json.dumps(old) + "\n")
+        (self.dir / "open.json").write_text(json.dumps([self.legacy("aaaa", "second", t)]))
+        self.assertEqual(self.core.handle({"action": "done", "id": "aaaa"}), "done [aaaa] archived")
+        self.assertEqual([r["text"] for r in self.core._records()], ["first", "second"])
+        self.assertEqual(self.items(), [])
+
+    def test_close_committed_before_a_crash_is_final_and_finishes_later(self):
+        iid = self.add("shipped item")
+        items = self.items()
+        items[0].update(status="done", closed=items[0]["created"], note="shipped")
+        (self.dir / "open.json").write_text(json.dumps(items))  # crashed right after the commit
+        self.assertTrue(self.core.handle({"action": "drop", "id": iid, "note": "cancelled"}).startswith("no open item"))
+        self.assertEqual(self.core.handle({"action": "list"}), "agenda empty")
+        self.add("other")
+        recs = list(self.core._records())
+        self.assertEqual([(r["text"], r["status"], r["note"]) for r in recs], [("shipped item", "done", "shipped")])
+
+    def test_crash_between_archive_and_save_does_not_duplicate(self):
+        iid = self.add("once")
+        items = self.items()
+        items[0].update(status="done", closed=items[0]["created"], note="")
+        (self.dir / "open.json").write_text(json.dumps(items))
+        (self.dir / "archive.jsonl").write_text(json.dumps(items[0]) + "\n")  # appended, then crashed
+        self.add("other")
+        self.assertEqual(len(list(self.core._records())), 1)
+
+    def test_torn_utf8_tail_and_line_separator(self):
+        iid = self.add("caf\u00e9 \u2028 note")
+        (self.dir / "archive.jsonl").write_bytes('{"id": "dead", "text": "caf\u00e9'.encode()[:-1])
+        self.core.handle({"action": "done", "id": iid})
+        self.assertIn("note", self.core.handle({"action": "search", "query": "note"}))
+
+    def test_bad_bytes_and_bad_fields_are_store_errors(self):
+        self.dir.mkdir(parents=True)
+        (self.dir / "open.json").write_bytes(b"[\xff]")
+        self.assertTrue(self.core.handle({"action": "list"}).startswith("error:"))
+        self.assertEqual(self.run_bin("hook", "text", "s").returncode, 0)
+        t = datetime.now(timezone.utc).isoformat()
+        (self.dir / "open.json").write_text(json.dumps([{**self.legacy("abcd", "x", t), "history": None}]))
+        self.assertTrue(self.core.handle({"action": "edit", "id": "abcd", "text": "y"}).startswith("error:"))
+
+    def test_bad_seen_entries_are_ignored(self):
+        self.add()
+        (self.dir / "seen.json").write_text('{"s": 5, "t": {"h": 1}}')
+        r = self.run_bin("hook", "text", "s")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("[agenda]", r.stdout)
 
     def test_malformed_record_is_an_error_and_hooks_survive(self):
         self.dir.mkdir(parents=True)
@@ -151,7 +208,7 @@ class Alarms(Store):
         out = self.core.handle({"action": "done", "id": iid})
         self.assertIn("alarm w1 may still fire", out)
         rec = json.loads((self.dir / "archive.jsonl").read_text())
-        self.assertEqual(rec["wake_id"], "w1")
+        self.assertEqual(rec["stale_alarms"], ["w1"])
 
     def test_cancel_drops_the_id(self):
         alarms = FakeAlarms()
@@ -199,6 +256,65 @@ class Alarms(Store):
         self.assertTrue(out.startswith("error:"))
         self.assertEqual(alarms.cancelled, ["w1"])
 
+    def test_close_and_snooze_cancel_nothing_until_saved(self):
+        alarms = FakeAlarms()
+        self.core.configure(alarms=alarms)
+        iid = self.add(remind_at="+30m")
+        with mock.patch.object(self.core, "_save", side_effect=OSError(28, "No space left on device")):
+            self.assertTrue(self.core.handle({"action": "done", "id": iid}).startswith("error:"))
+            self.assertTrue(self.core.handle({"action": "snooze", "id": iid}).startswith("error:"))
+        self.assertEqual(alarms.cancelled, [])
+        self.assertEqual(self.items()[0]["wake_id"], "w1")
+
+    def test_failed_take_back_names_the_alarm(self):
+        self.core.configure(alarms=FakeAlarms(cancel_error="exit 1"))
+        with mock.patch.object(self.core, "_save", side_effect=OSError(28, "No space left on device")):
+            out = self.core.handle({"action": "add", "text": "x", "when": "+1h", "context": "c", "remind_at": "+30m"})
+        self.assertIn("w1", out)
+        self.assertIn("by hand", out)
+
+    def test_cleanup_failure_after_commit_is_a_note_not_an_error(self):
+        alarms = FakeAlarms()
+        self.core.configure(alarms=alarms)
+        iid = self.add(remind_at="+30m")
+        real, calls = self.core._save, []
+        def flaky(items):
+            calls.append(1)
+            if len(calls) > 1:
+                raise OSError(28, "No space left on device")
+            real(items)
+        with mock.patch.object(self.core, "_save", side_effect=flaky):
+            out = self.core.handle({"action": "edit", "id": iid, "text": "new", "remind_at": "+1h"})
+        self.assertTrue(out.startswith("edited"), out)
+        self.assertIn("next change", out)
+        self.assertEqual(self.items()[0]["text"], "new")
+
+    def test_out_of_time_alarms_wait_for_the_next_call(self):
+        alarms = FakeAlarms()
+        self.core.configure(alarms=alarms)
+        iid = self.add(remind_at="+30m")
+        with mock.patch.object(self.core, "CALL_BUDGET", -1):
+            self.assertIn("not tried yet", self.core.handle({"action": "snooze", "id": iid}))
+        self.assertEqual(self.items()[0]["stale_alarms"], ["w1"])
+        self.core.handle({"action": "edit", "id": iid, "text": "y"})
+        self.assertNotIn("stale_alarms", self.items()[0])
+
+    def test_hermes_cli_is_pinned_to_the_profile(self):
+        spec = importlib.util.spec_from_file_location("ha", ROOT / "core" / "hermes_alarms.py")
+        ha = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ha)
+        log = Path(self.tmp.name) / "argv.log"
+        fake = Path(self.tmp.name) / "pinbin"
+        fake.mkdir()
+        (fake / "hermes").write_text(f'#!/bin/sh\necho "$*" >> {log}\necho cancelled\n')
+        (fake / "hermes").chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": f"{fake}:{os.environ['PATH']}"}):
+            ha.HermesAlarms(home=lambda: "/h").cancel("0123456789ab@/h/.hermes")
+            ha.HermesAlarms(home=lambda: "/h").cancel("0123456789ab@/h/.hermes/profiles/work")
+        lines = log.read_text().splitlines()
+        self.assertTrue(lines[0].startswith("-p default wake cancel"), lines)
+        self.assertTrue(lines[1].startswith("wake cancel"), lines)
+
     def test_reschedule_with_reminders_off_says_the_old_alarm_stands(self):
         alarms = FakeAlarms()
         self.core.configure(alarms=alarms)
@@ -209,7 +325,7 @@ class Alarms(Store):
     def fake_hermes(self, body):
         fake = Path(self.tmp.name) / "fakebin"
         fake.mkdir(exist_ok=True)
-        (fake / "hermes").write_text("#!/bin/sh\n" + body)
+        (fake / "hermes").write_text('#!/bin/sh\n[ "$1" = -p ] && shift 2\n' + body)
         (fake / "hermes").chmod(0o755)
         return {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}"}
 
@@ -330,13 +446,19 @@ class Runner(Store):
         self.assertTrue(out[2]["result"]["isError"])
 
     def test_mcp_checks_the_envelope_and_answers_batches(self):
+        batch = [{"jsonrpc": "2.0", "id": 7, "method": "ping"}, {"jsonrpc": "2.0", "method": "notifications/x"},
+                 {"jsonrpc": "2.0", "id": 8, "method": "ping"}]
         out = self.mcp({"id": 1, "method": "tools/call", "params": {"name": "agenda", "arguments": {"action": "list"}}},
                        "\n", {"jsonrpc": "2.0", "id": {"x": 1}, "method": "ping"},
-                       "\n", [{"jsonrpc": "2.0", "id": 7, "method": "ping"}, {"jsonrpc": "2.0", "method": "notifications/x"},
-                              {"jsonrpc": "2.0", "id": 8, "method": "ping"}])
+                       "\n", {"jsonrpc": "2.0", "id": 2, "method": "ping", "params": 17},
+                       "\n", batch,
+                       "\n", {"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+                       "\n", batch)
         self.assertEqual(out[0]["error"]["code"], -32600)
         self.assertEqual(out[1]["error"]["code"], -32600)
-        self.assertEqual([r["id"] for r in out[2]], [7, 8])
+        self.assertEqual(out[2]["error"]["code"], -32602)
+        self.assertEqual(out[3]["error"]["code"], -32600)
+        self.assertEqual([r["id"] for r in out[5]], [7, 8])
 
     def test_cli_rejects_unknown_and_reserved_options(self):
         self.assertNotEqual(self.run_bin("list", "--action", "drop").returncode, 0)

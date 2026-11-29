@@ -6,6 +6,7 @@ Alarm ids are "<wake id>@<Hermes home>" or "cron:<job id>@<Hermes home>", so an 
 cancelled in the profile that set it. Ids from before 1.1 have no "@" and use the current home.
 """
 import os, re, subprocess
+from pathlib import Path
 
 
 class HermesAlarms:
@@ -16,9 +17,13 @@ class HermesAlarms:
 
     def _run(self, argv, home=None):
         """Run a hermes CLI command in a profile, by default the active one (the context-local home is
-        not inherited by children). 15s keeps a close within the Pi adapter's 60s limit."""
-        return subprocess.run(argv, capture_output=True, text=True, timeout=15,
-                              env={**os.environ, "HERMES_HOME": str(home or self.home())})
+        not inherited by children). Hermes trusts HERMES_HOME only for a profiles/<name> dir; for a
+        root home it follows the sticky active_profile instead, so pin that case with -p default.
+        15s per command keeps a tool call within the Pi adapter's 60s limit."""
+        home = str(home or self.home())
+        pin = [] if Path(home).parent.name == "profiles" else ["-p", "default"]
+        return subprocess.run([argv[0], *pin, *argv[1:]], capture_output=True, text=True, timeout=15,
+                              env={**os.environ, "HERMES_HOME": home})
 
     def _backend(self):
         return self.backend() if callable(self.backend) else self.backend

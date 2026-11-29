@@ -60,7 +60,7 @@ Notes:
 
 **Any other MCP client** can run `bin/agenda mcp` from a clone for the tool. From a shell: `bin/agenda list`, `bin/agenda add "text" --when tomorrow --context "why"`, `bin/agenda done <id>`.
 
-Outside Hermes, settings come from environment variables: `AGENDA_DIR` (the store; default `$HERMES_HOME/agenda`, else `~/.hermes/agenda`), `AGENDA_USER_NAME`, `AGENDA_TIMEZONE` and `AGENDA_MAX_TOKENS`. Alarms are cancelled in `$HERMES_HOME` (else `~/.hermes`), whatever `AGENDA_DIR` says. Some agents don't pass your shell's environment to plugins (Codex, and OpenCode's background server), so those use the default store unless the variable is set where the agent starts. The store is shared per machine; agents on different machines each have their own.
+Outside Hermes, settings come from environment variables: `AGENDA_DIR` (the store; default `$HERMES_HOME/agenda`, else `~/.hermes/agenda`), `AGENDA_USER_NAME`, `AGENDA_TIMEZONE` and `AGENDA_MAX_TOKENS`. An alarm is always cancelled in the Hermes profile that set it, whatever `AGENDA_DIR` says. Some agents don't pass your shell's environment to plugins (Codex, and OpenCode's background server), so those use the default store unless the variable is set where the agent starts. The store is shared per machine; agents on different machines each have their own.
 
 ## What it does
 

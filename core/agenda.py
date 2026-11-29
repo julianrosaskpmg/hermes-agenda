@@ -38,7 +38,11 @@ class StoreBusy(Exception):
     """Another agent held the store lock past the wait limit."""
 
 
-LOCK_WAIT = 15  # seconds a tool call waits for the store; with a 15s hermes cancel this fits Pi's 60s limit
+LOCK_WAIT = 15  # seconds a tool call waits for the store
+CALL_BUDGET = 40  # seconds from the start of a tool call after which no new alarm cancel is started;
+                  # with hermes calls capped at 15s, a call ends within Pi's 60s limit
+_deadline = float("inf")
+_tried = {}  # alarm id -> error, for this tool call: a failed cancel isn't retried within one call
 
 
 ERRORS = ("error", "no open item", "unknown action")
@@ -186,12 +190,12 @@ def _load():
     """Open items. A missing store is empty; an unreadable one is an error, so nothing overwrites it."""
     f = _open_f()
     try:
-        raw = f.read_text()
+        raw = f.read_bytes()
     except FileNotFoundError:
         return []
     try:
-        items = json.loads(raw)
-    except ValueError as e:
+        items = json.loads(raw.decode("utf-8"))
+    except ValueError as e:  # includes UnicodeDecodeError
         raise StoreError(f"{f} is not valid JSON ({e}); fix or move it, nothing was changed")
     if not isinstance(items, list):
         raise StoreError(f"{f} is not a list of items; fix or move it, nothing was changed")
@@ -202,8 +206,11 @@ def _load():
 
 
 def _valid(i):
-    """An item the renderers can handle: string id and text, timezone-aware ISO times."""
+    """An item the code can handle: string id and text, timezone-aware ISO times, a list history,
+    a list of stale alarm ids."""
     if not (isinstance(i, dict) and isinstance(i.get("id"), str) and isinstance(i.get("text"), str)):
+        return False
+    if not isinstance(i.get("history", []), list) or not isinstance(i.get("stale_alarms", []), list):
         return False
     try:
         for k in ("created", "when", "snooze_until"):
@@ -223,39 +230,60 @@ def _save(items):
     os.replace(tmp, f)
 
 
+def _records():
+    """Archive records, one per physical line, each decoded on its own: a torn or bad line is
+    skipped without hiding the rest (and U+2028 inside a record doesn't split it)."""
+    f = _archive_f()
+    if not f.exists():
+        return
+    for line in f.read_bytes().split(b"\n"):
+        try:
+            r = json.loads(line.decode("utf-8"))
+        except ValueError:
+            continue
+        if isinstance(r, dict):
+            yield r
+
+
 def _short(wid):
     return str(wid).split("@", 1)[0]  # Hermes alarm ids carry "@<profile home>"
 
 
-def _cancel(item, keep_current=False):
-    """Cancel the item's alarms: ones left over from earlier replacements (stale_alarms), and the
-    current wake_id unless keep_current. An id stays on the item until its cancel is confirmed, so
-    it can be retried. Returns a note for the model, empty when all went well."""
-    ids = list(item.get("stale_alarms", []))
-    if item.get("wake_id") and not keep_current:
-        ids.append(item["wake_id"])
+def _retire(item):
+    """Move the item's current alarm onto its cancel list. Saved before any cancel is tried, so an
+    interrupted call leaves the id on disk, never only in memory."""
+    if item.get("wake_id"):
+        item.setdefault("stale_alarms", []).append(item.pop("wake_id"))
+
+
+def _cancel(item):
+    """Cancel the item's retired alarms (stale_alarms). An id stays until its cancel is confirmed,
+    so it can be retried; past the call's time budget the rest wait for the next call.
+    Returns a note for the model, empty when all went well."""
     failed = {}
-    for wid in ids:
+    for wid in item.get("stale_alarms", []):
+        if wid in _tried:
+            failed[wid] = _tried[wid]
+            continue
+        if time.monotonic() > _deadline:
+            failed[wid] = "not tried yet: out of time"
+            continue
         try:
             err = _alarms.cancel(wid)
         except Exception as e:
             err = str(e) or type(e).__name__
         if err:
-            failed[wid] = err
-    if item.get("wake_id") and not keep_current and item["wake_id"] not in failed:
-        item.pop("wake_id")
-    stale = [w for w in item.get("stale_alarms", []) if w in failed]
-    if stale:
-        item["stale_alarms"] = stale
+            failed[wid] = _tried[wid] = err
+    if failed:
+        item["stale_alarms"] = list(failed)
     else:
         item.pop("stale_alarms", None)
     return "; ".join(f"alarm {_short(w)} may still fire ({e})" for w, e in failed.items())
 
 
 def _set_alarm(item, when, why):
-    """Set a new alarm for the item. The one it replaces moves to stale_alarms and is cancelled by
-    _commit once the item is saved. If no new alarm is set, the old one stays.
-    Returns (new alarm id or None, note for the model)."""
+    """Set a new alarm for the item and retire the one it replaces. If no new alarm is set, the old
+    one stays. Returns (new alarm id or None, note for the model)."""
     try:
         wid, note = _alarms.set(when, f"Agenda [{item['id']}] {why}: {item['text']}. "
                                       f"Check it, then act or message {_user()}; update the agenda.")
@@ -263,29 +291,59 @@ def _set_alarm(item, when, why):
         wid, note = None, "reminder not set: the reminder backend failed"
     if not wid:
         return None, "; ".join(x for x in (note, "the earlier alarm still stands" if item.get("wake_id") else "") if x)
-    if item.get("wake_id"):
-        item.setdefault("stale_alarms", []).append(item["wake_id"])
+    _retire(item)
     item["wake_id"] = wid
     return wid, ""
 
 
-def _commit(items, it, new_wid=None):
-    """Save, then cancel the alarms the item replaced and save again. If the first save fails,
-    take back the alarm just set so it can't fire for an item that isn't on disk."""
+def _commit(items, new_wid=None):
+    """Save, which is the commit point; then cancel retired alarms and move closed items to the
+    archive, saving again. If the first save fails, take back the alarm just set, or name it so it
+    can be cancelled by hand. Anything after the commit that fails is reported, not raised: it
+    finishes on the next change."""
     try:
         _save(items)
-    except Exception:
+    except Exception as e:
         if new_wid:
             try:
-                _alarms.cancel(new_wid)
-            except Exception:
-                pass
+                err = _alarms.cancel(new_wid)
+            except Exception as ce:
+                err = str(ce) or type(ce).__name__
+            if err:
+                raise OSError(getattr(e, "errno", None), f"{getattr(e, 'strerror', None) or e}; and alarm "
+                              f"{new_wid} was set but couldn't be taken back ({err}): cancel it by hand")
         raise
-    if not it.get("stale_alarms"):
+    return _settle(items)
+
+
+def _settle(items):
+    """Finish committed work: cancel retired alarms, then archive closed items (once each, by uid)
+    and drop them from open.json. Safe to rerun after a crash at any point."""
+    if not any(i.get("stale_alarms") or i.get("status") for i in items):
         return ""
-    note = _cancel(it, keep_current=True)
-    _save(items)
-    return note
+    notes = []
+    try:
+        for it in items:
+            if it.get("stale_alarms"):
+                notes.append(_cancel(it))
+        closed = [i for i in items if i.get("status")]
+        if closed:
+            done = {r.get("uid") for r in _records() if r.get("uid")}
+            f = _archive_f()
+            lead = ""
+            if f.exists() and f.stat().st_size:
+                with f.open("rb") as fh:
+                    fh.seek(-1, 2)
+                    lead = "" if fh.read(1) == b"\n" else "\n"  # a torn last line stays on its own
+            new = [i for i in closed if i["uid"] not in done]
+            if new:
+                with f.open("a", encoding="utf-8") as fh:
+                    fh.write(lead + "".join(json.dumps(i, ensure_ascii=False) + "\n" for i in new))
+            items[:] = [i for i in items if not i.get("status")]
+        _save(items)
+    except Exception as e:
+        notes.append(f"saved, but tidying up failed ({e}); it finishes on the next change")
+    return "; ".join(n for n in notes if n)
 
 
 def _budget():
@@ -369,9 +427,12 @@ CLEARED = "[agenda] nothing due now: the items shown earlier were closed, snooze
 def _read_seen():
     try:
         seen = json.loads(_seen_f().read_text())
-        return seen if isinstance(seen, dict) else {}
     except Exception:
         return {}
+    if not isinstance(seen, dict):
+        return {}
+    return {k: v for k, v in seen.items()
+            if isinstance(v, dict) and isinstance(v.get("t"), (int, float)) and isinstance(v.get("h"), str)}
 
 
 def due_now(session_id=None, first_turn=False):
@@ -380,7 +441,7 @@ def due_now(session_id=None, first_turn=False):
     "unchanged" reminder and fresh is False; when a list it saw has emptied, text says so once.
     Without one: the full list whenever something is due, always fresh."""
     try:
-        items = _load()
+        items = [i for i in _load() if not i.get("status")]  # closed items waiting for the archive don't count
     except (StoreError, OSError):
         return None, False
     body = _render_due(items, _now(), _budget()) if items else None
@@ -391,8 +452,10 @@ def due_now(session_id=None, first_turn=False):
     if not body and prev.get("h", "empty") == "empty":
         return None, False
     t0, now = prev.get("t", 0), time.time()
-    woke = any(i.get("snooze_until") and t0 < datetime.fromisoformat(i["snooze_until"]).timestamp() <= now
-               for i in items)  # a snooze ended since this chat last saw the list: show it again
+    soon = now + INJECT_HOURS * 3600
+    woke = any(i.get("snooze_until") and i.get("when") and datetime.fromisoformat(i["when"]).timestamp() < soon
+               and t0 < datetime.fromisoformat(i["snooze_until"]).timestamp() <= now
+               for i in items)  # a due item's snooze ended since this chat last saw the list: show it again
     if body and not first_turn and not woke and prev.get("h") == h and now - t0 <= FULL_EVERY:
         return body.split(" (tool", 1)[0] + ", unchanged since last shown.", False
     try:
@@ -411,50 +474,6 @@ def due_now(session_id=None, first_turn=False):
 
 def _log(it, action, detail=""):
     it.setdefault("history", []).append([_now().isoformat(timespec="minutes"), action, detail])
-
-
-def _same(r, it):
-    """Same item: uid when it has one (items from before 1.1 don't), else id and creation time."""
-    if it.get("uid"):
-        return r.get("uid") == it["uid"]
-    return r.get("id") == it["id"] and r.get("created") == it.get("created")
-
-
-def _archived(it):
-    """True if this exact close is already in the archive: the process died after appending it and
-    before saving open.json, and the close is being retried. A record of the same item with a
-    different history (it was edited in between) doesn't count, so the newer close is kept."""
-    f = _archive_f()
-    if not f.exists():
-        return False
-    for line in f.read_text().splitlines():
-        if it["id"] in line:
-            try:
-                r = json.loads(line)
-            except ValueError:
-                continue
-            if _same(r, it) and len(r.get("history", [])) == len(it.get("history", [])):
-                return True
-    return False
-
-
-def _archive(it, status, note):
-    """Close an item into the archive. Returns (note about its alarms, archive size before the
-    append or None) so a failed save of open.json can roll the append back."""
-    it.update(status=status, closed=_now().isoformat(timespec="minutes"), note=note or "")
-    alarm = _cancel(it)
-    _log(it, status, note or "")
-    if _archived(it):
-        return alarm, None
-    f, lead = _archive_f(), ""
-    size = f.stat().st_size if f.exists() else 0
-    if size:
-        with f.open("rb") as fh:
-            fh.seek(-1, 2)
-            lead = "" if fh.read(1) == b"\n" else "\n"  # an interrupted write left a partial line
-    with f.open("a") as fh:
-        fh.write(lead + json.dumps(it, ensure_ascii=False) + "\n")
-    return alarm, size
 
 
 def _too_long(args):
@@ -493,6 +512,9 @@ def _clean(args):
 
 def handle(args, **_):
     """The `agenda` tool. Returns a short text result for the model."""
+    global _deadline
+    _deadline = time.monotonic() + CALL_BUDGET
+    _tried.clear()
     try:
         args = _clean(args)
         with _lock(write=args["action"] not in READS, timeout=LOCK_WAIT):
@@ -501,11 +523,18 @@ def handle(args, **_):
         return f"error: {e}"
     except OSError as e:
         return f"error: can't use the agenda store at {_dir()}: {e.strerror or e}"
+    finally:
+        _deadline = float("inf")
 
 
 def _handle(args):
     a = args["action"]
-    items, now = _load(), _now()
+    store, now, pre = _load(), _now(), ""
+    if a not in READS:
+        for i in store:
+            i.setdefault("uid", secrets.token_hex(8))  # items from before 1.1: an identity before any close
+        pre = _settle(store)  # finish what an interrupted call left: alarm cancels, archive moves
+    items = [i for i in store if not i.get("status")]
 
     def find(i):
         hits = [x for x in items if x["id"] == i]
@@ -514,7 +543,8 @@ def _handle(args):
         return hits[0] if hits else None
 
     def joined(*notes):
-        return "".join(f"; {n}" for n in notes if n)
+        parts = [p for n in notes if n for p in n.split("; ")]
+        return "".join(f"; {p}" for p in dict.fromkeys(parts))
 
     try:
         if a == "list":
@@ -528,7 +558,7 @@ def _handle(args):
         if a == "add":
             if not (args.get("text") and args.get("when") and args.get("context")):
                 return "error: add needs `text`, `when` (today/tomorrow/this week/date/time) and `context` (why it matters, where it came from, next step)"
-            ids, iid = {i["id"] for i in items}, secrets.token_hex(2)
+            ids, iid = {i["id"] for i in store}, secrets.token_hex(2)
             while iid in ids:
                 iid = secrets.token_hex(2)
             it = {"id": iid, "uid": secrets.token_hex(8), "text": args["text"], "owner": args.get("owner", "me"),
@@ -537,23 +567,18 @@ def _handle(args):
                   "context": args["context"]}
             _log(it, "added", f"when {_fmt(it['when'])}")
             wid, note = _set_alarm(it, _parse_when(args["remind_at"]), "reminder") if args.get("remind_at") else (None, "")
-            items.append(it)
-            _commit(items, it, wid)
-            return f"added [{it['id']}]" + (f", wake {_short(wid)}" if wid else "") + joined(note)
+            store.append(it)
+            after = _commit(store, wid)
+            return f"added [{it['id']}]" + (f", wake {_short(wid)}" if wid else "") + joined(pre, note, after)
         if a in ("done", "drop"):
             it = find(args.get("id"))
             if not it:
                 return f"no open item {args.get('id')!r}"
-            note, size = _archive(it, "done" if a == "done" else "dropped", args.get("note"))
-            items.remove(it)
-            try:
-                _save(items)
-            except Exception:
-                if size is not None:
-                    with _archive_f().open("r+b") as fh:
-                        fh.truncate(size)  # the close didn't happen: take its archive record back
-                raise
-            return f"{a} [{it['id']}] archived" + joined(note)
+            status = "done" if a == "done" else "dropped"
+            it.update(status=status, closed=now.isoformat(timespec="minutes"), note=args.get("note", ""))
+            _log(it, status, args.get("note", ""))
+            _retire(it)
+            return f"{a} [{it['id']}] archived" + joined(pre, _commit(store))
         if a == "snooze":
             it = find(args.get("id"))
             if not it:
@@ -561,9 +586,9 @@ def _handle(args):
             t = _parse_when(args.get("until") or "+2h")
             it["snooze_until"] = t.isoformat(timespec="minutes")
             _log(it, "snoozed", f"until {_fmt(it['snooze_until'])}")
-            note = _cancel(it, keep_current=bool(args.get("keep_wake")))
-            _save(items)
-            return f"snoozed [{it['id']}] until {_fmt(it['snooze_until'])}" + joined(note)
+            if not args.get("keep_wake"):
+                _retire(it)
+            return f"snoozed [{it['id']}] until {_fmt(it['snooze_until'])}" + joined(pre, _commit(store))
         if a == "edit":
             it = find(args.get("id"))
             if not it:
@@ -575,18 +600,17 @@ def _handle(args):
                 it["when"] = _parse_when(args["when"]).isoformat(timespec="minutes")
             wid, note = _set_alarm(it, _parse_when(args["remind_at"]), "reminder") if args.get("remind_at") else (None, "")
             _log(it, "edited", ", ".join(k for k in ("text", "owner", "context", "when", "remind_at") if args.get(k)))
-            return f"edited [{it['id']}]" + joined(note, _commit(items, it, wid))
+            return f"edited [{it['id']}]" + joined(pre, note, _commit(store, wid))
         if a == "search":
             q, out = (args.get("query") or "").lower(), []
-            if _archive_f().exists():
-                for line in _archive_f().read_text().splitlines():
-                    if q in line.lower():
-                        try:
-                            r = json.loads(line)
-                        except ValueError:
-                            continue
+            for r in _records():
+                if q in json.dumps(r, ensure_ascii=False).lower():
+                    try:
                         hist = "; ".join(f"{_fmt(t)} {act}{' ' + d if d else ''}" for t, act, d in r.get("history", []))
-                        out.append(f"[{r['id']}] {r['status']}: {r['text']}\n    {hist or 'added ' + _fmt(r['created'])}" + (f"\n    outcome: {r['note']}" if r.get("note") else ""))
+                        out.append(f"[{r['id']}] {r.get('status', '?')}: {r['text']}\n    {hist or 'added ' + _fmt(r['created'])}"
+                                   + (f"\n    outcome: {r['note']}" if r.get("note") else ""))
+                    except (KeyError, TypeError, ValueError):
+                        continue  # a damaged record: skip it, keep searching
             return "\n".join(out[-20:]) or "no archived match"
     except (KeyError, ValueError, OverflowError) as e:
         return f"error: {e}"
