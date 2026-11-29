@@ -47,7 +47,7 @@ class HermesAlarms:
                 m = re.search(r"Created job: ([0-9a-f]{12})", out)
                 wid = f"cron:{m[1]}" if m else None
             else:
-                out = self._run(["hermes", "wake", "add", when.strftime("%Y-%m-%d %H:%M"), prompt], home).stdout
+                out = self._run(["hermes", "wake", "add", when.isoformat(timespec="minutes"), prompt], home).stdout
                 m = re.search(r"wake ([0-9a-f]{12})", out)
                 wid = m[1] if m else None
         except Exception:

@@ -56,7 +56,7 @@ Notes:
 - Cursor runs hooks from marketplace plugins only with "Include third-party plugins, skills and other configs" turned on.
 - Antigravity installs from a local folder because its marketplaces are curated.
 - Cursor and Kiro have not been tested live yet.
-- Only Hermes can set alarms (`remind_at`). In the other agents, items still come up when due, and closing an item cancels any alarm Hermes set for it. If that cancel fails, the tool says so and the cancel is retried on later changes (up to 10 times). Each alarm names its reminder time and tells Hermes to act only while `agenda list` still shows that time for the open item, so an alarm that couldn't be cancelled, or was replaced, stays quiet.
+- Only Hermes can set alarms (`remind_at`). In the other agents, items still come up when due, and closing an item cancels any alarm Hermes set for it. If that cancel fails, the tool says so and the cancel is retried on later changes (up to 10 times). Each alarm carries a schedule token (`#abc123`, shown by `agenda list`) and tells Hermes to act only while the open item still shows that token, so an alarm that couldn't be cancelled, or was replaced, stays quiet.
 
 **Any other MCP client** can run `bin/agenda mcp` from a clone for the tool. From a shell: `bin/agenda list`, `bin/agenda add "text" --when tomorrow --context "why"`, `bin/agenda done <id>`.
 

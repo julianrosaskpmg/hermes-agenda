@@ -147,6 +147,27 @@ class StoreSafety(Store):
         self.assertTrue(self.core.handle({"action": "edit", "id": "abcd", "text": "Submit invoice B"}).startswith("edited"))
         self.assertEqual(self.items()[0]["context"], "client B")
 
+    def test_same_details_but_a_different_alarm_is_a_different_item(self):
+        t = datetime.now(timezone.utc).isoformat(timespec="minutes")
+        self.dir.mkdir(parents=True)
+        a = {**self.legacy("abcd", "Submit invoice", t), "wake_id": "cron:aaaaaaaaaaaa"}
+        rec = {**a, "status": "done", "closed": t, "note": "", "history": a["history"] + [[t, "done", ""]]}
+        b = {**self.legacy("abcd", "Submit invoice", t), "wake_id": "cron:bbbbbbbbbbbb"}
+        (self.dir / "archive.jsonl").write_text(json.dumps(rec) + "\n")
+        (self.dir / "open.json").write_text(json.dumps([b]))
+        self.assertTrue(self.core.handle({"action": "edit", "id": "abcd", "text": "x"}).startswith("edited"))
+
+    def test_adopted_items_alarm_is_queued_for_cancel(self):
+        self.core.configure(alarms=FakeAlarms(fail_ids={"cron:aaaaaaaaaaaa"}))
+        t = datetime.now(timezone.utc).isoformat(timespec="minutes")
+        self.dir.mkdir(parents=True)
+        a = {**self.legacy("abcd", "x", t), "wake_id": "cron:aaaaaaaaaaaa"}
+        rec = {**a, "status": "done", "closed": t, "note": "", "history": a["history"] + [[t, "done", ""]]}
+        (self.dir / "archive.jsonl").write_text(json.dumps(rec) + "\n")
+        (self.dir / "open.json").write_text(json.dumps([a]))
+        self.add("other")
+        self.assertEqual([e["id"] for e in json.loads((self.dir / "cancels.json").read_text())], ["cron:aaaaaaaaaaaa"])
+
     def test_close_waiting_for_the_archive_is_searchable(self):
         iid = self.add("pending close")
         items = self.items()
@@ -312,16 +333,18 @@ class Alarms(Store):
                 return super().set(when, prompt)
         self.core.configure(alarms=Recorder())
         iid = self.add(remind_at="+30m")
-        at = self.core._fmt(self.items()[0]["remind_at"])
-        self.assertIn(f"act only if [{iid}] is still open and shows 'reminder {at}'", prompts[0])
-        self.assertIn(f"reminder {at}", self.core.handle({"action": "list"}))
+        tok = self.items()[0]["remind_token"]
+        self.assertIn(f"act only if [{iid}] is still open and its line shows '#{tok}'", prompts[0])
+        self.assertIn(f"#{tok}", self.core.handle({"action": "list"}))
+        self.core.configure(setting=lambda k: "America/New_York" if k == "timezone" else None)
+        self.assertIn(f"#{tok}", self.core.handle({"action": "list"}))  # a zone change doesn't break the match
 
     def test_a_superseded_or_retired_reminder_no_longer_matches(self):
         self.core.configure(alarms=FakeAlarms())
         iid = self.add(remind_at="+30m")
-        first = self.core._fmt(self.items()[0]["remind_at"])
-        self.core.handle({"action": "edit", "id": iid, "remind_at": "+1d"})
-        self.assertNotIn(f"reminder {first}", self.core.handle({"action": "list"}))
+        first = self.items()[0]["remind_token"]
+        self.core.handle({"action": "edit", "id": iid, "remind_at": "+30m"})  # same time, new schedule
+        self.assertNotIn(f"#{first}", self.core.handle({"action": "list"}))
         self.core.handle({"action": "snooze", "id": iid})
         self.assertNotIn("| reminder", self.core.handle({"action": "list"}))
 
@@ -387,6 +410,35 @@ class Alarms(Store):
                 break
         self.assertIn("gave up cancelling alarm w1", out)
         self.assertFalse((self.dir / "cancels.json").exists())
+
+    def test_skipped_retries_are_not_counted(self):
+        self.core.configure(alarms=FakeAlarms(fail_ids={"w1"}))
+        iid = self.add(remind_at="+30m")
+        with mock.patch.object(self.core, "CALL_BUDGET", -1):
+            self.core.handle({"action": "done", "id": iid})
+            for n in range(self.core.RETRY_MAX + 2):
+                self.core.handle({"action": "add", "text": f"x{n}", "when": "+1h", "context": "c"})
+        self.assertEqual(json.loads((self.dir / "cancels.json").read_text())[0]["tries"], 0)
+
+    def test_misshapen_queue_is_kept_not_overwritten(self):
+        self.core.configure(alarms=FakeAlarms(fail_ids={"w2"}))
+        self.dir.mkdir(parents=True)
+        (self.dir / "cancels.json").write_text('{"id": "w1", "item": "x", "tries": 1}')
+        iid = self.add(remind_at="+30m")
+        self.core.handle({"action": "done", "id": iid})
+        self.assertEqual((self.dir / "cancels.json").read_text(), '{"id": "w1", "item": "x", "tries": 1}')
+        self.assertEqual(self.items()[0]["status"], "done")  # committed; finishes once the file is fixed
+
+    def test_interrupted_replacement_retires_the_old_alarm(self):
+        alarms = FakeAlarms()
+        self.core.configure(alarms=alarms)
+        iid = self.add(remind_at="+30m")
+        items = self.items()
+        items[0].update(remind_token="new123", alarm_pending=True)  # died while replacing w1
+        (self.dir / "open.json").write_text(json.dumps(items))
+        self.add("other")
+        self.assertIn("w1", alarms.cancelled)
+        self.assertEqual(self.items()[0]["remind_token"], "new123")
 
     def test_out_of_time_alarms_wait_for_the_next_call(self):
         alarms = FakeAlarms()
@@ -455,8 +507,9 @@ class Alarms(Store):
                                '"wake cancel") [ "$HERMES_HOME" = /p/a ] && echo cancelled || echo "profile not found" >&2; exit 1;; esac\n')
         with mock.patch.dict(os.environ, env):
             a = ha.HermesAlarms(home=lambda: "/p/a")
-            wid, _ = a.set(datetime.now(timezone.utc), "x")
+            wid, _ = a.set(datetime(2026, 5, 12, 12, 0, tzinfo=timezone(timedelta(hours=9))), "x")
             self.assertEqual(wid, "0123456789ab@/p/a")
+            self.assertIn("wake add 2026-05-12T12:00+09:00", log.read_text())  # the zone travels with the time
             b = ha.HermesAlarms(home=lambda: "/p/b", cancel_only=True)
             self.assertIsNone(b.cancel(wid))
             self.assertEqual(log.read_text().splitlines()[-1].split()[0], "/p/a")
