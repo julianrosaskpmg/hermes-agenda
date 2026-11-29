@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Agenda outside Hermes: the same core as the Hermes plugin, for other agents.
+
+  agenda mcp                       stdio MCP server with the `agenda` tool
+  agenda hook                      per-turn hook: prints items due within 24h (reads hook JSON on stdin)
+  agenda list | search <query>     plain CLI; also add, done, drop, snooze, edit
+  agenda add "text" --when tomorrow --context "why, source, next step"
+  agenda done <id> --note "outcome"
+
+Store: $AGENDA_DIR, else $HERMES_HOME/agenda, else ~/.hermes/agenda (shared with Hermes).
+Settings: AGENDA_USER_NAME, AGENDA_TIMEZONE, AGENDA_MAX_TOKENS. No alarms outside Hermes.
+"""
+import importlib.util, json, sys
+from pathlib import Path
+
+_spec = importlib.util.spec_from_file_location("agenda_core", Path(__file__).resolve().parent.parent / "__init__.py")
+core = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(core)
+
+
+def mcp():
+    """Minimal MCP over stdio (newline-delimited JSON-RPC): initialize, ping, tools/list, tools/call."""
+    tool = {"name": "agenda", "description": core.SCHEMA["description"], "inputSchema": core.SCHEMA["parameters"]}
+    for line in sys.stdin:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if "id" not in msg:
+            continue  # notification
+        method, params = msg.get("method"), msg.get("params") or {}
+        if method == "initialize":
+            result = {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
+                      "capabilities": {"tools": {}}, "serverInfo": {"name": "agenda", "version": "1.1.0"}}
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            result = {"tools": [tool]}
+        elif method == "tools/call" and params.get("name") == "agenda":
+            text = core.handle(params.get("arguments") or {})
+            result = {"content": [{"type": "text", "text": text}], "isError": text.startswith("error")}
+        else:
+            reply = {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": f"unknown method {method}"}}
+            print(json.dumps(reply), flush=True)
+            continue
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+
+
+def hook():
+    """Claude Code / Codex UserPromptSubmit or SessionStart: add the due list as context, or nothing."""
+    try:
+        data = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        data = {}
+    event = data.get("hook_event_name") or "UserPromptSubmit"
+    out = core.on_pre_llm_call(session_id=data.get("session_id") or "cli", is_first_turn=event == "SessionStart")
+    if out:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": out["context"]}}))
+
+
+POSITIONAL = {"add": "text", "edit": "id", "done": "id", "drop": "id", "snooze": "id", "search": "query"}
+
+
+def cli(argv):
+    args, rest = {"action": argv[0]}, argv[1:]
+    while rest:
+        a = rest.pop(0)
+        if a.startswith("--") and rest:
+            args[a[2:].replace("-", "_")] = rest.pop(0)
+        elif argv[0] in POSITIONAL and POSITIONAL[argv[0]] not in args:
+            args[POSITIONAL[argv[0]]] = a
+        else:
+            sys.exit(f"agenda: unexpected argument {a!r}")
+    text = core.handle(args)
+    print(text)
+    return 1 if text.startswith(("error", "no open item", "unknown")) else 0
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1:] or ["list"]
+    if cmd[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+    elif cmd[0] == "mcp":
+        mcp()
+    elif cmd[0] == "hook":
+        hook()
+    else:
+        sys.exit(cli(cmd))

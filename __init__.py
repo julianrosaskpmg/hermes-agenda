@@ -5,8 +5,11 @@ $HERMES_HOME/agenda/archive.jsonl (append-only, searchable) so nothing is lost.
 Settings (user_name, timezone, reminders) come from plugins.entries.agenda.settings via the plugin context.
 A pre_llm_call hook shows the open list; one tool lets the model add, tick,
 drop, snooze, edit and search. Reminders use `hermes wake` or a one-shot `hermes cron` job.
+
+Outside Hermes (bin/agenda: MCP server, per-turn hook, CLI) the same code runs with no plugin
+context: settings come from AGENDA_* env vars, AGENDA_DIR can move the store, and no alarms are set.
 """
-import hashlib, json, os, re, secrets, subprocess, time
+import contextlib, fcntl, hashlib, json, os, re, secrets, subprocess, time
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -23,7 +26,16 @@ def _home():
 
 
 def _dir():
-    return _home() / "agenda"
+    return Path(os.path.expanduser(os.environ["AGENDA_DIR"])) if os.environ.get("AGENDA_DIR") else _home() / "agenda"
+
+
+@contextlib.contextmanager
+def _lock():
+    """Serialize read-modify-write of the store: Hermes and other agents may share it."""
+    _dir().mkdir(parents=True, exist_ok=True)
+    with open(_dir() / ".lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
 
 
 def _run(argv, timeout):
@@ -54,8 +66,9 @@ _CTX = None  # PluginContext, set in register(); settings come only through it
 
 
 def _setting(key, default):
+    """Plugin settings in Hermes; AGENDA_<KEY> env vars elsewhere (bin/agenda)."""
     try:
-        v = _CTX.get_config(key) if _CTX else None
+        v = _CTX.get_config(key) if _CTX else os.environ.get("AGENDA_" + key.upper())
     except Exception:
         v = None
     return default if v in (None, "") else v
@@ -161,6 +174,8 @@ def _cron_blocked():
 
 
 def _backend():
+    if not _CTX:
+        return "off"  # outside Hermes: no alarms, items still come up when due
     return _setting("reminders", "wake" if _wake_enabled() else "cron")
 
 
@@ -170,8 +185,9 @@ def _wake(cmd, *args):
     settings.cron_deliver), or "off". Returns an id ("cron:<id>" for cron) or None."""
     backend = _backend()
     try:
-        if cmd == "cancel" and args and str(args[0]).startswith("cron:"):
-            _run(["hermes", "cron", "remove", args[0][5:]], 30)
+        if cmd == "cancel":  # whatever the backend now, an alarm for a closed item must go
+            wid = str(args[0])
+            _run(["hermes", "cron", "remove", wid[5:]] if wid.startswith("cron:") else ["hermes", "wake", "cancel", wid], 30)
             return None
         if backend == "off":
             return None
@@ -202,6 +218,8 @@ def _set_wake(item, when, why):
     if wid:
         item["wake_id"] = wid
         return ""
+    if not _CTX:
+        return "reminder not set: alarms only work inside Hermes; the item still comes up when due"
     return "" if _backend() == "off" else "reminder not set: the reminder backend did not confirm it"
 
 
@@ -324,6 +342,11 @@ def _too_long(args):
 
 
 def handle(args, **_):
+    with _lock():
+        return _handle(args)
+
+
+def _handle(args):
     a = args.get("action")
     items, now = _load(), _now()
     find = lambda i: next((x for x in items if x["id"] == i), None)

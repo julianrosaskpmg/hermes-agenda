@@ -27,6 +27,32 @@ That's enough to start. Optional settings, under `plugins.entries.agenda.setting
 
 Snooze and the per-turn list work with none of these set.
 
+## Other agents (Claude Code, Codex)
+
+The same list works in other agents through `bin/agenda` (Python 3.9+, no dependencies). By default it uses the same store as Hermes on that machine, so an item added in one agent shows up in the others. Outside Hermes there are no alarms: items come up when due.
+
+Claude Code:
+
+```text
+/plugin install agenda --marketplace zzzubair/hermes-agenda
+```
+
+Codex (clone the repo, then):
+
+```bash
+codex mcp add agenda -- /path/to/hermes-agenda/bin/agenda mcp
+```
+
+and add the per-turn hook to `~/.codex/hooks.json` (Codex asks you to trust it on the next start):
+
+```json
+{"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "/path/to/hermes-agenda/bin/agenda hook", "timeout": 10}]}]}}
+```
+
+Any other MCP client (OpenCode and so on) can run `bin/agenda mcp` for the tool. `bin/agenda list`, `bin/agenda add "text" --when tomorrow --context "why"` and `bin/agenda done <id>` work from a shell too.
+
+Settings come from environment variables: `AGENDA_DIR` (store; default `$HERMES_HOME/agenda`, else `~/.hermes/agenda`), `AGENDA_USER_NAME`, `AGENDA_TIMEZONE`, `AGENDA_MAX_TOKENS`. Use `AGENDA_DIR` when your Hermes profile lives somewhere else.
+
 ## What it does
 
 - One `agenda` tool with `add`, `done`, `drop`, `snooze`, `edit`, `list` and `search`.
@@ -40,8 +66,8 @@ Snooze and the per-turn list work with none of these set.
 ## Disclosures
 
 - `pre_llm_call` runs on every turn and adds up to `max_tokens` of due items, or nothing. Subagent turns get nothing.
-- Data is stored in plaintext under `$HERMES_HOME/agenda/`: `open.json` for open items, `archive.jsonl` for closed ones (append-only) and `seen.json`, which records what each chat was last shown. No message text is stored.
-- Shell commands run only for hard-deadline reminders. With `reminders: wake` the plugin runs `hermes wake add` and `hermes wake cancel`. With `cron` it runs `hermes cron create` and `hermes cron remove` for one-shot jobs named `agenda-reminder`; inside a cron run it creates none unless `cron.allow_agent_scheduling` is on. With `off` it runs nothing.
+- Data is stored in plaintext under `$HERMES_HOME/agenda/`: `open.json` for open items, `archive.jsonl` for closed ones (append-only), `seen.json`, which records what each chat was last shown, and `.lock`, which keeps two agents from writing at once. No message text is stored.
+- Shell commands run only for hard-deadline reminders. With `reminders: wake` the plugin runs `hermes wake add` and `hermes wake cancel`. With `cron` it runs `hermes cron create` and `hermes cron remove` for one-shot jobs named `agenda-reminder`; inside a cron run it creates none unless `cron.allow_agent_scheduling` is on. With `off` it creates none. Closing or rescheduling an item that already has an alarm cancels that alarm with `hermes wake cancel` or `hermes cron remove`, whichever agent closes it.
 - No network calls, credentials, telemetry or background processes.
 
 MIT licensed.
