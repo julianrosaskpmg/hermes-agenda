@@ -8,7 +8,7 @@ configure() with three things: where the data lives, how to read a setting, and 
 cancel alarms. Everything else (the tool, the per-turn due list) is the same for all of them.
 Stdlib only.
 """
-import contextlib, fcntl, hashlib, json, os, re, secrets, time
+import contextlib, contextvars, fcntl, hashlib, json, os, re, secrets, time
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -26,7 +26,7 @@ class NoAlarms:
     def set(self, when, prompt):
         return None, "reminder not set: this agent has no alarms; the item still comes up when due"
 
-    def cancel(self, wid):
+    def cancel(self, wid, deadline=None):
         return "this agent can't cancel alarms"
 
 
@@ -41,8 +41,10 @@ class StoreBusy(Exception):
 LOCK_WAIT = 15  # seconds a tool call waits for the store
 CALL_BUDGET = 40  # seconds from the start of a tool call after which no new alarm cancel is started;
                   # with hermes calls capped at 15s, a call ends within Pi's 60s limit
-_deadline = float("inf")
-_tried = {}  # alarm id -> error, for this tool call: a failed cancel isn't retried within one call
+# (deadline, {alarm id: error}) for the current write call; a ContextVar so concurrent calls in one
+# process (threads, several profile stores) each have their own. A failed cancel isn't retried within a call.
+_call = contextvars.ContextVar("agenda_call", default=None)
+RETRY_MAX = 10  # attempts for a queued alarm cancel before giving up and saying so
 
 
 ERRORS = ("error", "no open item", "unknown action")
@@ -61,7 +63,8 @@ _alarms = NoAlarms()
 def configure(data_dir=None, setting=None, alarms=None):
     """data_dir: callable -> Path (resolved per call). setting: callable(key) -> value or None.
     alarms: object with set(when: datetime, prompt: str) -> (id | None, note) and
-    cancel(id) -> None when the alarm is gone (cancelled or already fired), else a short error."""
+    cancel(id, deadline=None) -> None when the alarm is gone (cancelled or already fired), else a
+    short error; deadline is a time.monotonic() value after which it shouldn't start new work."""
     global _data_dir, _get_setting, _alarms
     _data_dir = data_dir or _data_dir
     _get_setting = setting or _get_setting
@@ -82,6 +85,10 @@ def _archive_f():
 
 def _seen_f():
     return _dir() / "seen.json"
+
+
+def _queue_f():
+    return _dir() / "cancels.json"
 
 
 @contextlib.contextmanager
@@ -250,10 +257,11 @@ def _short(wid):
 
 
 def _retire(item):
-    """Move the item's current alarm onto its cancel list. Saved before any cancel is tried, so an
-    interrupted call leaves the id on disk, never only in memory."""
+    """Move the item's current alarm onto its cancel list and clear its reminder time. Saved before
+    any cancel is tried, so an interrupted call leaves the id on disk, never only in memory."""
     if item.get("wake_id"):
         item.setdefault("stale_alarms", []).append(item.pop("wake_id"))
+    item.pop("remind_at", None)
 
 
 def _cancel(item):
@@ -262,18 +270,9 @@ def _cancel(item):
     Returns a note for the model, empty when all went well."""
     failed = {}
     for wid in item.get("stale_alarms", []):
-        if wid in _tried:
-            failed[wid] = _tried[wid]
-            continue
-        if time.monotonic() > _deadline:
-            failed[wid] = "not tried yet: out of time"
-            continue
-        try:
-            err = _alarms.cancel(wid)
-        except Exception as e:
-            err = str(e) or type(e).__name__
+        err = _try_cancel(wid)
         if err:
-            failed[wid] = _tried[wid] = err
+            failed[wid] = err
     if failed:
         item["stale_alarms"] = list(failed)
     else:
@@ -281,23 +280,96 @@ def _cancel(item):
     return "; ".join(f"alarm {_short(w)} may still fire ({e})" for w, e in failed.items())
 
 
-def _set_alarm(item, when, why):
-    """Set a new alarm for the item and retire the one it replaces. If no new alarm is set, the old
-    one stays. Returns (new alarm id or None, note for the model).
-
-    Callers save the item before this, so an alarm never exists for an item that isn't on disk; and
-    every alarm prompt says to do nothing unless the item is still open. An alarm whose id is lost
-    (the process dies between setting it and saving the id) can then only remind about an open item."""
+def _try_cancel(wid):
+    """One cancel attempt within the current call's budget. None when the alarm is gone."""
+    deadline, tried = _call.get() or (float("inf"), {})
+    if wid in tried:
+        return tried[wid]
+    if time.monotonic() > deadline:
+        return "not tried yet: out of time"
     try:
-        wid, note = _alarms.set(when, f"Agenda [{item['id']}] {why}: {item['text']}. First check the agenda: "
-                                      f"if [{item['id']}] is no longer open, do nothing. Otherwise act or "
-                                      f"message {_user()}, and update the agenda.")
+        err = _alarms.cancel(wid, deadline=deadline)
+    except Exception as e:
+        err = str(e) or type(e).__name__
+    if err:
+        tried[wid] = err
+    return err
+
+
+def _read_queue():
+    try:
+        q = json.loads(_queue_f().read_text())
+    except FileNotFoundError:
+        return []
+    except ValueError:
+        raise StoreError(f"{_queue_f()} is not valid JSON; fix or move it, nothing was changed")
+    return [e for e in q if isinstance(e, dict) and isinstance(e.get("id"), str)] if isinstance(q, list) else []
+
+
+def _write_queue(q):
+    if not q:
+        _queue_f().unlink(missing_ok=True)
+        return
+    tmp = _queue_f().with_suffix(".tmp")
+    tmp.write_text(json.dumps(q, indent=1, ensure_ascii=False))
+    os.replace(tmp, _queue_f())
+
+
+def _retry_queue(add=()):
+    """Alarms of closed items whose cancel isn't confirmed live in cancels.json, retried on every
+    write until the backend confirms or RETRY_MAX attempts. Returns a note, empty when all is well."""
+    q = _read_queue()
+    known = {e["id"] for e in q}
+    q += [{"id": w, "item": label, "tries": 1} for w, label in add if w not in known]
+    if not q:
+        return ""
+    notes, keep = [], []
+    for e in q:
+        if (e["id"], e.get("item")) not in add:  # just tried by the close itself
+            e["tries"] = e.get("tries", 0) + 1
+            if not _try_cancel(e["id"]):
+                continue
+        if e["tries"] >= RETRY_MAX:
+            notes.append(f"gave up cancelling alarm {_short(e['id'])} for {e.get('item', '?')} after {e['tries']} tries; it may still fire")
+            continue
+        keep.append(e)
+    _write_queue(keep)
+    return "; ".join(notes)
+
+
+def _plan_alarm(item, when):
+    """Record the reminder before creating it: the item shows the new time (a generation) and a
+    pending flag, and the caller saves this before calling _set_alarm. Returns what to restore if
+    no alarm gets set."""
+    prev = (item.get("remind_at"), item.get("alarm_pending"))
+    item["remind_at"], item["alarm_pending"] = when.isoformat(timespec="minutes"), True
+    return prev
+
+
+def _set_alarm(item, when, why, prev):
+    """Create the alarm planned by _plan_alarm and retire the one it replaces. If none is set, the
+    old reminder stays. Returns (new alarm id or None, note for the model).
+
+    Every alarm prompt names its reminder time and says to act only while the agenda still shows
+    that time for an open item. So an alarm whose id was lost (the process died between creating it
+    and saving its id) does nothing once the item is closed, snoozed or given another time, and is
+    the requested reminder otherwise."""
+    at = _fmt(item["remind_at"])
+    try:
+        wid, note = _alarms.set(when, f"Agenda [{item['id']}] {why} for {at}: {item['text']}. First run "
+                                      f"`agenda list`: act only if [{item['id']}] is still open and shows "
+                                      f"'reminder {at}'; otherwise do nothing. Then act or message {_user()}, "
+                                      f"and update the agenda.")
     except Exception:
         wid, note = None, "reminder not set: the reminder backend failed"
     if not wid:
+        for k, v in zip(("remind_at", "alarm_pending"), prev):
+            item.pop(k, None) if v is None else item.__setitem__(k, v)
         return None, "; ".join(x for x in (note, "the earlier alarm still stands" if item.get("wake_id") else "") if x)
+    remind = item["remind_at"]
     _retire(item)
-    item["wake_id"] = wid
+    item.update(wake_id=wid, remind_at=remind)
+    item.pop("alarm_pending", None)
     return wid, ""
 
 
@@ -324,14 +396,21 @@ def _commit(items, new_wid=None):
 def _settle(items):
     """Finish committed work: cancel retired alarms, then archive closed items (once each, by uid)
     and drop them from open.json. Safe to rerun after a crash at any point."""
-    if not any(i.get("stale_alarms") or i.get("status") for i in items):
+    if not any(i.get("stale_alarms") or i.get("status") or i.get("alarm_pending") for i in items) \
+            and not _queue_f().exists():
         return ""
     notes = []
+    for it in items:
+        if it.pop("alarm_pending", None) and it.get("remind_at") and not it.get("status"):
+            notes.append(f"[{it['id']}]: setting its reminder for {_fmt(it['remind_at'])} was interrupted, so it may "
+                         f"not exist; set it again with edit remind_at if it matters")
     try:
         for it in items:
             if it.get("stale_alarms"):
                 notes.append(_cancel(it))
         closed = [i for i in items if i.get("status")]
+        # A closed item's alarms that still won't cancel go to the retry queue before it's archived.
+        notes.append(_retry_queue([(w, f"[{i['id']}] {i['text']}") for i in closed for w in i.get("stale_alarms", [])]))
         if closed:
             done = {r.get("uid") for r in _records() if r.get("uid")}
             f = _archive_f()
@@ -385,6 +464,8 @@ def _render(items, now, budget=None):
         wt = datetime.fromisoformat(w) if w else None
         when = f"{_rel(wt, now)}, {_fmt(w)}" if w else "NO DATE: set one"
         line = f"- [{it['id']}] {when} | {tag}: {it['text']}"
+        if it.get("remind_at"):  # also while pending: an alarm created just before a crash is this one
+            line += f" | reminder {_fmt(it['remind_at'])}"
         if not budget or (wt and (wt - now).total_seconds() < DETAIL_HOURS * 3600):
             ctx = it.get("context") or "no context: add why/source/next step"
             line += f"\n    {ctx} (added {_fmt(it['created'])})"
@@ -523,8 +604,14 @@ def _adopt(store):
     legacy = [i for i in store if not i.get("uid")]
     if not legacy:
         return ""
-    archived = {(r.get("id"), r.get("created"), r.get("text")) for r in _records() if not r.get("uid")}
-    gone = [i for i in legacy if (i["id"], i.get("created"), i["text"]) in archived]
+    old = [r for r in _records() if not r.get("uid") and r.get("status")]
+
+    def closed_copy(i, r):  # r is i plus what a 1.0 close adds: status, closed, note, one history entry
+        h, rh = i.get("history", []), r.get("history", [])
+        same = all(r.get(k) == v for k, v in i.items() if k not in ("history", "wake_id"))
+        return same and len(rh) == len(h) + 1 and rh[:len(h)] == h
+
+    gone = [i for i in legacy if any(closed_copy(i, r) for r in old)]
     for i in legacy:
         i["uid"] = secrets.token_hex(8)
     if gone:
@@ -536,7 +623,6 @@ def _adopt(store):
 
 def handle(args, **_):
     """The `agenda` tool. Returns a short text result for the model."""
-    global _deadline
     start = time.monotonic()
     try:
         args = _clean(args)
@@ -544,14 +630,11 @@ def handle(args, **_):
         with _lock(write=write, timeout=LOCK_WAIT):
             if not write:
                 return _handle(args)
-            # Set only while holding the store lock, so overlapping calls in one process can't reset it.
-            _deadline = start + CALL_BUDGET
-            _tried.clear()
+            token = _call.set((start + CALL_BUDGET, {}))
             try:
                 return _handle(args)
             finally:
-                _deadline = float("inf")
-                _tried.clear()
+                _call.reset(token)
     except (ValueError, StoreError, StoreBusy) as e:
         return f"error: {e}"
     except OSError as e:
@@ -602,8 +685,9 @@ def _handle(args):
             wid, note = None, ""
             if args.get("remind_at"):
                 remind = _parse_when(args["remind_at"])
-                _save(store)  # the item is on disk before its alarm exists
-                wid, note = _set_alarm(it, remind, "reminder")
+                prev = _plan_alarm(it, remind)
+                _save(store)  # the item and its planned reminder are on disk before the alarm exists
+                wid, note = _set_alarm(it, remind, "reminder", prev)
             after = _commit(store, wid)
             return f"added [{it['id']}]" + (f", wake {_short(wid)}" if wid else "") + joined(pre, note, after)
         if a in ("done", "drop"):
@@ -638,8 +722,9 @@ def _handle(args):
             wid, note = None, ""
             if args.get("remind_at"):
                 remind = _parse_when(args["remind_at"])
-                _save(store)  # the edit is on disk before the new alarm exists
-                wid, note = _set_alarm(it, remind, "reminder")
+                prev = _plan_alarm(it, remind)
+                _save(store)  # the edit and its planned reminder are on disk before the alarm exists
+                wid, note = _set_alarm(it, remind, "reminder", prev)
             return f"edited [{it['id']}]" + joined(pre, note, _commit(store, wid))
         if a == "search":
             q, out = (args.get("query") or "").lower(), []

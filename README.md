@@ -56,7 +56,7 @@ Notes:
 - Cursor runs hooks from marketplace plugins only with "Include third-party plugins, skills and other configs" turned on.
 - Antigravity installs from a local folder because its marketplaces are curated.
 - Cursor and Kiro have not been tested live yet.
-- Only Hermes can set alarms (`remind_at`). In the other agents, items still come up when due, and closing an item cancels any alarm Hermes set for it. If that cancel fails, the tool says so and the alarm id is kept. Every alarm tells Hermes to check the agenda first and do nothing if the item is closed, so one that couldn't be cancelled stays quiet.
+- Only Hermes can set alarms (`remind_at`). In the other agents, items still come up when due, and closing an item cancels any alarm Hermes set for it. If that cancel fails, the tool says so and the cancel is retried on later changes (up to 10 times). Each alarm names its reminder time and tells Hermes to act only while `agenda list` still shows that time for the open item, so an alarm that couldn't be cancelled, or was replaced, stays quiet.
 
 **Any other MCP client** can run `bin/agenda mcp` from a clone for the tool. From a shell: `bin/agenda list`, `bin/agenda add "text" --when tomorrow --context "why"`, `bin/agenda done <id>`.
 
@@ -75,7 +75,7 @@ Outside Hermes, settings come from environment variables: `AGENDA_DIR` (the stor
 ## Disclosures
 
 - Each turn, Hermes's `pre_llm_call` hook (and the per-turn hook in other agents) adds up to `max_tokens` of due items, or nothing. Hermes subagent turns get nothing.
-- Data is stored in plaintext under `$HERMES_HOME/agenda/` (or `$AGENDA_DIR`), with permissions from your umask: `open.json` for open items, `archive.jsonl` for closed ones (append-only), `seen.json`, which records which list each chat was last shown, and `.lock`, which keeps two agents from writing at once. No message text is stored.
+- Data is stored in plaintext under `$HERMES_HOME/agenda/` (or `$AGENDA_DIR`), with permissions from your umask: `open.json` for open items, `archive.jsonl` for closed ones (append-only), `seen.json`, which records which list each chat was last shown, `cancels.json` (only while an alarm cancel is being retried), and `.lock`, which keeps two agents from writing at once. No message text is stored.
 - The store is shared by every agent on the machine that uses it. Item text and context added in one agent are shown to the models of the others, including models from other providers.
 - In Hermes the plugin runs in-process. Other agents start `bin/agenda` (Python): MCP clients keep it running as a child process for the session, and the per-turn hooks and the Pi and OpenCode adapters run it once per call.
 - Shell commands run only for hard-deadline reminders. With `reminders: wake` Hermes runs `hermes wake add` and `hermes wake cancel`. With `cron` it runs `hermes cron create` and `hermes cron remove` for one-shot jobs named `agenda-reminder`; inside a cron run it creates none unless `cron.allow_agent_scheduling` is on. With `off` it creates none. Closing, snoozing or rescheduling an item that has an alarm cancels it with `hermes wake cancel` or `hermes cron remove`, from whichever agent does it.

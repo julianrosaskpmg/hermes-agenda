@@ -5,7 +5,7 @@ Hermes alarm, but closing an item from any agent still cancels the alarm Hermes 
 Alarm ids are "<wake id>@<Hermes home>" or "cron:<job id>@<Hermes home>", so an alarm is always
 cancelled in the profile that set it. Ids from before 1.1 have no "@" and use the current home.
 """
-import os, re, subprocess
+import os, re, subprocess, time
 from pathlib import Path
 
 
@@ -55,11 +55,14 @@ class HermesAlarms:
         return (f"{wid}@{home}", "") if wid else (None, "reminder not set: the reminder backend did not confirm it")
 
     def _homes(self):
-        """Every Hermes profile home on this machine: the root and each profiles/<name> with a config."""
+        """Every Hermes profile home on this machine: the root and every directory under profiles/
+        (Hermes runs cron and wake in a profile dir even without a config.yaml). Raises OSError if
+        the profiles dir exists but can't be listed, so the caller keeps the alarm id."""
         home = Path(str(self.home()))
         root = home.parent.parent if home.parent.name == "profiles" else home
-        named = sorted(p for p in (root / "profiles").glob("*") if (p / "config.yaml").exists()) \
-            if (root / "profiles").is_dir() else []
+        profiles = root / "profiles"
+        named = sorted(p for p in profiles.iterdir() if p.is_dir() and not p.name.startswith(".")) \
+            if profiles.is_dir() else []
         return [str(h) for h in dict.fromkeys([home, root, *named])]
 
     def _cancel_in(self, job, cron, home):
@@ -85,7 +88,7 @@ class HermesAlarms:
                 return "gone" if last == "cancelled" else "missing"
         return out.splitlines()[-1][:160] if out else f"exit {r.returncode}"
 
-    def cancel(self, wid):
+    def cancel(self, wid, deadline=None):
         """Whatever the backend is now, an alarm for a closed item must go. Returns None only when the
         backend says it's gone (cancelled now, or already fired or removed), else a short reason.
         Ids from before 1.1 don't say which profile set them, so every profile is asked, and the id
@@ -94,7 +97,14 @@ class HermesAlarms:
         cron = alarm.startswith("cron:")
         job = alarm[5:] if cron else alarm
         errors = []
-        for h in [home] if home else self._homes():
+        try:
+            homes = [home] if home else self._homes()
+        except OSError as e:
+            return f"couldn't list Hermes profiles ({e.strerror or e})"
+        for n, h in enumerate(homes):
+            if n and deadline is not None and time.monotonic() > deadline:
+                errors.append("not tried in every profile yet: out of time")
+                break
             res = self._cancel_in(job, cron, h)
             if res == "gone" or (res == "missing" and home):
                 return None

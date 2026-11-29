@@ -136,6 +136,17 @@ class StoreSafety(Store):
         self.assertTrue(self.core.handle({"action": "drop", "id": "abcd", "note": "cancelled"}).startswith("no open item"))
         self.assertEqual([r["note"] for r in self.core._records()], ["shipped"])
 
+    def test_reused_id_with_a_different_client_is_not_taken_for_a_closed_copy(self):
+        t = datetime.now(timezone.utc).isoformat(timespec="minutes")
+        self.dir.mkdir(parents=True)
+        a = {**self.legacy("abcd", "Submit invoice", t), "context": "client A"}
+        rec = {**a, "status": "done", "closed": t, "note": "", "history": a["history"] + [[t, "done", ""]]}
+        b = {**self.legacy("abcd", "Submit invoice", t), "context": "client B", "owner": "user"}
+        (self.dir / "archive.jsonl").write_text(json.dumps(rec) + "\n")
+        (self.dir / "open.json").write_text(json.dumps([b]))
+        self.assertTrue(self.core.handle({"action": "edit", "id": "abcd", "text": "Submit invoice B"}).startswith("edited"))
+        self.assertEqual(self.items()[0]["context"], "client B")
+
     def test_close_waiting_for_the_archive_is_searchable(self):
         iid = self.add("pending close")
         items = self.items()
@@ -215,7 +226,7 @@ class FakeAlarms:
         self.n += 1
         return f"w{self.n}", ""
 
-    def cancel(self, wid):
+    def cancel(self, wid, deadline=None):
         self.cancelled.append(wid)
         return "exit 1" if wid in self.fail_ids else self.cancel_error
 
@@ -301,7 +312,29 @@ class Alarms(Store):
                 return super().set(when, prompt)
         self.core.configure(alarms=Recorder())
         iid = self.add(remind_at="+30m")
-        self.assertIn(f"if [{iid}] is no longer open, do nothing", prompts[0])
+        at = self.core._fmt(self.items()[0]["remind_at"])
+        self.assertIn(f"act only if [{iid}] is still open and shows 'reminder {at}'", prompts[0])
+        self.assertIn(f"reminder {at}", self.core.handle({"action": "list"}))
+
+    def test_a_superseded_or_retired_reminder_no_longer_matches(self):
+        self.core.configure(alarms=FakeAlarms())
+        iid = self.add(remind_at="+30m")
+        first = self.core._fmt(self.items()[0]["remind_at"])
+        self.core.handle({"action": "edit", "id": iid, "remind_at": "+1d"})
+        self.assertNotIn(f"reminder {first}", self.core.handle({"action": "list"}))
+        self.core.handle({"action": "snooze", "id": iid})
+        self.assertNotIn("| reminder", self.core.handle({"action": "list"}))
+
+    def test_interrupted_reminder_is_reported_and_still_shown(self):
+        self.core.configure(alarms=FakeAlarms())
+        iid = self.add()
+        items = self.items()
+        items[0].update(remind_at=items[0]["when"], alarm_pending=True)  # died after planning it
+        (self.dir / "open.json").write_text(json.dumps(items))
+        self.assertIn("reminder", self.core.handle({"action": "list"}))
+        self.assertIn("was interrupted", self.core.handle({"action": "add", "text": "y", "when": "+1h", "context": "c"}))
+        self.assertNotIn("alarm_pending", self.items()[0])
+        self.assertEqual(self.items()[0]["remind_at"], items[0]["when"])
 
     def test_close_and_snooze_cancel_nothing_until_saved(self):
         alarms = FakeAlarms()
@@ -329,6 +362,31 @@ class Alarms(Store):
         self.assertTrue(out.startswith("edited"), out)
         self.assertIn("next change", out)
         self.assertEqual(self.items()[0]["text"], "new")
+
+    def test_closed_items_alarm_is_retried_until_it_cancels(self):
+        alarms = FakeAlarms(fail_ids={"w1"})
+        self.core.configure(alarms=alarms)
+        iid = self.add(remind_at="+30m")
+        self.assertIn("may still fire", self.core.handle({"action": "done", "id": iid}))
+        self.assertEqual([e["id"] for e in json.loads((self.dir / "cancels.json").read_text())], ["w1"])
+        self.add("other")  # still failing: stays queued
+        self.assertTrue((self.dir / "cancels.json").exists())
+        alarms.fail_ids.clear()
+        self.add("another")
+        self.assertFalse((self.dir / "cancels.json").exists())
+        self.assertEqual(alarms.cancelled.count("w1"), 3)
+
+    def test_queued_cancel_gives_up_after_the_limit(self):
+        self.core.configure(alarms=FakeAlarms(fail_ids={"w1"}))
+        iid = self.add(remind_at="+30m")
+        self.core.handle({"action": "done", "id": iid})
+        out = ""
+        for n in range(self.core.RETRY_MAX):
+            out = self.core.handle({"action": "add", "text": f"x{n}", "when": "+1h", "context": "c"})
+            if "gave up" in out:
+                break
+        self.assertIn("gave up cancelling alarm w1", out)
+        self.assertFalse((self.dir / "cancels.json").exists())
 
     def test_out_of_time_alarms_wait_for_the_next_call(self):
         alarms = FakeAlarms()
@@ -361,8 +419,7 @@ class Alarms(Store):
         ha = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(ha)
         root = Path(self.tmp.name) / "hroot"
-        (root / "profiles" / "work").mkdir(parents=True)
-        (root / "profiles" / "work" / "config.yaml").write_text("{}")
+        (root / "profiles" / "work").mkdir(parents=True)  # no config.yaml: Hermes still runs cron/wake here
         log = Path(self.tmp.name) / "u.log"
         env = self.fake_hermes(f'echo "$HERMES_HOME" >> {log}\n'
                                f'[ "$HERMES_HOME" = "{root}/profiles/work" ] && echo cancelled || echo "no such wake"\n')
