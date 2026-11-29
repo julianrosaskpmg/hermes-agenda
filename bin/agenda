@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Agenda for agents other than Hermes: the same core, run from the command line.
+
+  agenda mcp                      stdio MCP server with the `agenda` tool (any MCP client)
+  agenda hook claude|codex|agy|copilot|cursor
+                                  per-turn hook: reads the hook JSON on stdin, prints that agent's reply
+  agenda hook text [SESSION] [--cwd DIR]
+                                  plain due list for TS adapters (Pi, OpenCode); no SESSION = always full
+  agenda schema | call '<json>'   the tool's JSON schema, and one tool call, for TS adapters
+  agenda list | search <query>    plain CLI; also add, done, drop, snooze, edit
+  agenda add "text" --when tomorrow --context "why, source, next step"
+  agenda done <id> --note "outcome"
+
+Store: $AGENDA_DIR, else $HERMES_HOME/agenda, else ~/.hermes/agenda (shared with Hermes on this machine).
+Project: items belong to the git repo (or folder) an agent works in, and each project sees only its
+own list. The project comes from the `project` argument, else $AGENDA_PROJECT, else the MCP client's
+first root, else the current directory (home or / mean personal items). `--project all` lists everything.
+Settings: AGENDA_USER_NAME, AGENDA_TIMEZONE, AGENDA_MAX_TOKENS. Alarms only work inside Hermes, but
+closing an item here still cancels the alarm Hermes set for it (in $HERMES_HOME, else ~/.hermes).
+"""
+import importlib.util, json, os, sys
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load(name):
+    spec = importlib.util.spec_from_file_location(f"agenda_{name}", ROOT / "core" / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+core = _load("agenda")
+
+
+def _hermes_home():
+    return Path(os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes"))
+
+
+def _data_dir():
+    if os.environ.get("AGENDA_DIR"):
+        return Path(os.path.expanduser(os.environ["AGENDA_DIR"]))
+    return _hermes_home() / "agenda"
+
+
+core.configure(data_dir=_data_dir, setting=lambda key: os.environ.get("AGENDA_" + key.upper()),
+               alarms=_load("hermes_alarms").HermesAlarms(home=_hermes_home, cancel_only=True))
+
+def _path(d):
+    """A directory from a hook or MCP root: a plain path or a file:// URI."""
+    if isinstance(d, str) and d.startswith("file://"):
+        return unquote(urlparse(d).path)
+    return d if isinstance(d, str) and d else None
+
+
+def _where(d=None, state=None):
+    """The project a call or hook belongs to: the directory the agent reported, else $AGENDA_PROJECT,
+    else the MCP client's root, else the current directory, unless that's this plugin's own folder
+    (Codex and Antigravity start plugins there), which says nothing: then UNKNOWN."""
+    for c in (_path(d), os.environ.get("AGENDA_PROJECT"), (state or {}).get("root")):
+        if c:
+            return core.project_of(c)
+    cwd = Path.cwd().resolve()
+    return core.UNKNOWN if cwd == ROOT or ROOT in cwd.parents else core.project_of(cwd)
+
+
+def _scope(d=None, state=None):
+    w = _where(d, state)
+    return core.PERSONAL if w == core.UNKNOWN else w
+
+
+def _schema(state=None):
+    """The schema as this server sees its project. A client with roots tells it later, per call."""
+    here = _where(state=state)
+    if here == core.UNKNOWN and (state or {}).get("roots"):
+        here = None
+    return core.schema(coding=True, here=here)
+
+
+VERSION = "1.1.0"
+PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")  # MCP revisions this server speaks
+
+
+def _rpc(msg, state):
+    """One JSON-RPC message -> its reply, or None for notifications and stray replies."""
+    def error(code, text, mid=None):
+        return {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": text}}
+
+    if not isinstance(msg, dict):
+        return error(-32600, "invalid request")
+    if "method" not in msg and ("result" in msg or "error" in msg):
+        if msg.get("id") == "agenda-roots":  # our roots/list request: the client's workspace folders
+            roots = (msg.get("result") or {}).get("roots") if isinstance(msg.get("result"), dict) else None
+            first = next((r.get("uri") for r in roots or [] if isinstance(r, dict) and _path(r.get("uri"))), None)
+            state["root"] = _path(first)
+        return None  # any other reply is to a request we never sent
+    mid = msg.get("id")
+    good_id = "id" not in msg or (isinstance(mid, (str, int)) and not isinstance(mid, bool))
+    if msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str) or not good_id:
+        return error(-32600, "invalid request", mid if good_id else None)
+    if "id" not in msg:  # notification; when the client has roots, ask for them
+        if msg["method"] in ("notifications/initialized", "notifications/roots/list_changed") and state.get("roots"):
+            return {"jsonrpc": "2.0", "id": "agenda-roots", "method": "roots/list"}
+        return None
+    if "params" in msg and not isinstance(msg["params"], dict):
+        return error(-32602, "params must be an object", mid)
+    method, params = msg["method"], msg.get("params") or {}
+    try:
+        if method == "initialize":
+            asked = params.get("protocolVersion")
+            state["version"] = asked if asked in PROTOCOLS else PROTOCOLS[0]
+            caps = params.get("capabilities")
+            state["roots"] = isinstance(caps, dict) and isinstance(caps.get("roots"), dict)
+            result = {"protocolVersion": state["version"],
+                      "capabilities": {"tools": {}}, "serverInfo": {"name": "agenda", "version": VERSION}}
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            schema = _schema(state)
+            result = {"tools": [{"name": "agenda", "description": schema["description"], "inputSchema": schema["parameters"]}]}
+        elif method == "tools/call":
+            if params.get("name") != "agenda":
+                return error(-32602, f"unknown tool {params.get('name')!r}", mid)
+            text = core.handle(params.get("arguments") if params.get("arguments") is not None else {},
+                               scope=_scope(state=state))
+            result = {"content": [{"type": "text", "text": text}], "isError": core.is_error(text)}
+        else:
+            return error(-32601, f"method not found: {method}", mid)
+    except Exception as e:
+        return error(-32603, f"internal error: {e}", mid)
+    return {"jsonrpc": "2.0", "id": mid, "result": result}
+
+
+def mcp():
+    """Minimal MCP over stdio (newline-delimited JSON-RPC): initialize, ping, tools/list, tools/call.
+    Batches only under 2025-03-26, the one revision that has them. A bad message gets a JSON-RPC
+    error and the server keeps reading."""
+    state = {"version": None}
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
+        else:
+            if isinstance(msg, list):
+                if msg and state["version"] == "2025-03-26":
+                    reply = [r for r in (_rpc(m, state) for m in msg) if r and "method" not in r]
+                else:
+                    reply = {"jsonrpc": "2.0", "id": None,
+                             "error": {"code": -32600, "message": "batches aren't part of this protocol revision"}}
+            else:
+                reply = _rpc(msg, state)
+        if reply:
+            print(json.dumps(reply), flush=True)
+
+
+def hook(host, session=None, cwd=None):
+    """These agents keep injected context in the transcript, so only a new or changed list is sent.
+    Without a session id there's nothing to dedupe against, so the full list goes every time.
+    Each shows the list of the project its working directory is in."""
+    if host == "text":
+        text, fresh = core.due_now(session, scope=_scope(cwd))
+        if text and fresh:
+            print(text)
+        return
+    try:
+        data = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        data = {}
+    if host in ("claude", "codex"):  # same contract: snake_case input, hookSpecificOutput reply
+        event = data.get("hook_event_name") or "UserPromptSubmit"
+        text, fresh = core.due_now(data.get("session_id"), first_turn=event == "SessionStart", scope=_scope(data.get("cwd")))
+        if text and fresh:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}))
+    elif host == "agy":  # Antigravity: camelCase input, injectSteps reply; PreInvocation runs before every model call
+        # hooks run in the plugin folder; the workspace comes in the input
+        text, fresh = core.due_now(data.get("conversationId"),
+                                   scope=_scope((data.get("workspacePaths") or [None])[0] or data.get("cwd")))
+        steps = [{"systemMessage": {"systemMessage": text}}] if text and fresh else []
+        print(json.dumps({"injectSteps": steps} if steps else {}))
+    elif host == "copilot":  # userPromptSubmitted: camelCase input, top-level additionalContext reply
+        text, fresh = core.due_now(data.get("sessionId"), scope=_scope(data.get("cwd") or data.get("workingDirectory")))
+        print(json.dumps({"additionalContext": text} if text and fresh else {}))
+    elif host == "cursor":  # sessionStart only: Cursor has no per-prompt hook that can add context
+        text, _ = core.due_now(data.get("session_id") or data.get("conversation_id"), first_turn=True,
+                               scope=_scope((data.get("workspace_roots") or [None])[0]))
+        print(json.dumps({"additional_context": text} if text else {}))
+    else:
+        sys.exit(f"agenda: unknown hook host {host!r} (claude, codex, agy, copilot, cursor, text)")
+
+
+POSITIONAL = {"add": "text", "edit": "id", "done": "id", "drop": "id", "snooze": "id", "search": "query"}
+OPTIONS = set(core.SCHEMA["parameters"]["properties"]) - {"action"}  # includes project
+
+
+def cli(argv):
+    action, rest = argv[0], argv[1:]
+    if action not in core.ACTIONS:
+        sys.exit(f"agenda: unknown command {action!r} (agenda --help)")
+    args = {"action": action}
+    while rest:
+        a = rest.pop(0)
+        if a.startswith("--"):
+            key = a[2:].replace("-", "_")
+            if key not in OPTIONS:
+                sys.exit(f"agenda: unknown option {a}")
+            if not rest or rest[0].startswith("--"):
+                sys.exit(f"agenda: {a} needs a value")
+            args[key] = rest.pop(0)
+        elif action in POSITIONAL and POSITIONAL[action] not in args:
+            args[POSITIONAL[action]] = a
+        else:
+            sys.exit(f"agenda: unexpected argument {a!r}")
+    text = core.handle(args, scope=_scope())
+    print(text)
+    return 1 if core.is_error(text) else 0
+
+
+def call(raw):
+    try:
+        text = core.handle(json.loads(raw), scope=_scope())
+    except ValueError as e:
+        text = f"error: arguments are not JSON ({e})"
+    print(text)
+    return 1 if core.is_error(text) else 0
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1:] or ["list"]
+    if cmd[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+    elif cmd[0] == "mcp":
+        mcp()
+    elif cmd[0] == "schema":
+        print(json.dumps(_schema()))
+    elif cmd[0] == "call":
+        sys.exit(call(cmd[1] if len(cmd) > 1 else sys.stdin.read()))
+    elif cmd[0] == "hook":
+        rest, cwd = cmd[2:], None
+        if "--cwd" in rest:
+            i = rest.index("--cwd")
+            cwd, rest = (rest[i + 1] if i + 1 < len(rest) else None), rest[:i] + rest[i + 2:]
+        hook(cmd[1] if len(cmd) > 1 else "claude", rest[0] if rest else None, cwd)
+    else:
+        sys.exit(cli(cmd))

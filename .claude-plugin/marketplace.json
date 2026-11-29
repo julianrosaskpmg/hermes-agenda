@@ -1,0 +1,16 @@
+{
+  "name": "hermes-agenda",
+  "owner": {
+    "name": "Zubair Shaik"
+  },
+  "plugins": [
+    {
+      "name": "agenda",
+      "source": "./",
+      "description": "The agent's own todo list, shared across agents."
+    }
+  ],
+  "metadata": {
+    "description": "Agenda: the agent's own todo list, shared across agents."
+  }
+}

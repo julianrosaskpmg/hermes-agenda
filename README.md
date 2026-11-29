@@ -27,10 +27,57 @@ That's enough to start. Optional settings, under `plugins.entries.agenda.setting
 
 Snooze and the per-turn list work with none of these set.
 
+If you also use agenda from other agents, run version 1.1 or later in Hermes and restart Hermes after updating. Version 1.0 doesn't lock the store, so a running 1.0 can overwrite changes other agents make.
+
+## Other agents
+
+One core (`core/agenda.py`, Python 3.10+, no dependencies) and a thin adapter per agent. Every agent gets the same `agenda` tool, and on one machine they all share one store, so an item added in Claude Code shows up in Hermes. Each agent installs it through its own plugin manager.
+
+| Agent | Install | Due list shown |
+|---|---|---|
+| Hermes | see [Install](#install) | every turn |
+| Claude Code | `/plugin marketplace add zzzubair/hermes-agenda`, then `/plugin install agenda@hermes-agenda` | every turn |
+| GitHub Copilot CLI | `copilot plugin marketplace add zzzubair/hermes-agenda`, then `copilot plugin install agenda@hermes-agenda` | every turn, in trusted folders |
+| Antigravity | `git clone https://github.com/zzzubair/hermes-agenda`, then `agy plugin install ./hermes-agenda` | every turn |
+| OpenCode | `opencode plugin add github:zzzubair/hermes-agenda` | every turn |
+| Pi | `pi install git:github.com/zzzubair/hermes-agenda` | every turn |
+| Codex | `codex plugin marketplace add zzzubair/hermes-agenda`, then `codex plugin add agenda@hermes-agenda` | tool only |
+| Cursor | `/add-plugin https://github.com/zzzubair/hermes-agenda` | session start |
+| Kiro | IDE: Powers, Add Custom Power, Import from repository URL. CLI: clone the repo, then `kiro-cli powers install ./hermes-agenda` | tool only |
+
+### Projects
+
+Coding agents keep a list per project, so a session only carries the items for the code it's working on. The project is the git repo of the agent's working directory, keyed by its remote, so every clone and worktree of a repo shares one list (a repo with no remote is keyed by its folder, and a folder outside git is its own project). In a project, the per-turn list and `agenda list` show only that project's items, and new items go to it. Ids work everywhere, so `done <id>` closes an item from any list.
+
+Hermes has no project: it sees personal items (those tied to no project) and one line counting what's due in each project, such as `Also due in projects: widget 2, clashlens 1`. Ask it for a project by name ("add this to the clashlens list") and it passes `project`. A project named this way before any coding agent worked in it joins the repo of that name later.
+
+Every agent can pass `project` to pick another list: a path, a project name, `personal`, or `all` to list everything. `search` looks through every project unless given one.
+
+How each agent tells agenda where it is: Claude Code, Copilot, Antigravity, Cursor and Pi hooks send their working directory; OpenCode passes it to the tool's server as `AGENDA_PROJECT`; MCP clients that support roots send their workspace. Codex starts the tool's server inside the plugin folder and sends no roots, so there the tool description asks the model to pass its working directory on each call. From a shell, `bin/agenda list` uses the current directory.
+
+"Every turn" means a hook adds the due list before the model answers. It is small (about 50 tokens for one item, capped at `max_tokens`, 300 by default). Agents that keep it in the transcript get it again only when the list changes or an hour has passed, plus one line when everything they were shown is closed or snoozed. Where there is no per-turn hook, the tool description and the bundled `agenda` skill ask the model to run `agenda list` at the start of a session; Kiro loads the skill only when it judges the task relevant.
+
+Requirements: Linux or macOS (on Windows, run the agent in WSL) with Python 3.10+ on `PATH` as `python3`.
+
+Notes:
+
+- Copilot runs plugin hooks only in folders you have trusted. In an untrusted folder you still get the tool.
+- Codex 0.172 doesn't load hooks from plugins in the shared Agent Plugins format, so it gets the tool and the skill but no per-turn list.
+- Cursor runs hooks from marketplace plugins only with "Include third-party plugins, skills and other configs" turned on.
+- Antigravity installs from a local folder because its marketplaces are curated.
+- Cursor and Kiro have not been tested live yet.
+- Known limit: if Hermes is killed in the moment between creating a wake alarm and saving its id, the agenda can't cancel that alarm. If the item is closed before it fires, Wake may still show its notice, though the agent then sees the item is closed and does nothing.
+- Only Hermes can set alarms (`remind_at`). In the other agents, items still come up when due, and closing an item cancels any alarm Hermes set for it. If that cancel fails, the tool says so and the cancel is retried on later changes (up to 10 times). Each alarm carries a schedule token (`#abc123`, shown by `agenda list`) and tells Hermes to act only while the open item still shows that token, so an alarm that couldn't be cancelled, or was replaced, stays quiet.
+
+**Any other MCP client** can run `bin/agenda mcp` from a clone for the tool. From a shell: `bin/agenda list`, `bin/agenda add "text" --when tomorrow --context "why"`, `bin/agenda done <id>`.
+
+Outside Hermes, settings come from environment variables: `AGENDA_DIR` (the store; default `$HERMES_HOME/agenda`, else `~/.hermes/agenda`), `AGENDA_PROJECT` (the working directory, for agents that don't report one), `AGENDA_USER_NAME`, `AGENDA_TIMEZONE` and `AGENDA_MAX_TOKENS`. Alarms set by 1.1 or later are cancelled in the Hermes profile that set them, whatever `AGENDA_DIR` says; older alarm ids are looked for in every profile. Some agents don't pass your shell's environment to plugins (Codex, and OpenCode's background server), so those use the default store unless the variable is set where the agent starts. The store is shared per machine; agents on different machines each have their own.
+
 ## What it does
 
 - One `agenda` tool with `add`, `done`, `drop`, `snooze`, `edit`, `list` and `search`.
 - Every item has a `when` (today, tomorrow, this week, next week, a date or a time) and a `context` line saying why it matters, where it came from and the next step.
+- In coding agents, items belong to the project being worked on, and each project sees only its own list (see [Projects](#projects)).
 - Each turn, the plugin shows the agent only items due within 24 hours, at most 5, one line each. Overdue items also get their context line. When nothing is due, it adds nothing. `agenda list` shows the rest.
 - Snooze hides an item until a time. It then comes back into the list and the agent raises it the next time you talk, so no alarm is needed.
 - Every change is timestamped. Done and dropped items move to an append-only archive the agent can search later.
@@ -39,9 +86,11 @@ Snooze and the per-turn list work with none of these set.
 
 ## Disclosures
 
-- `pre_llm_call` runs on every turn and adds up to `max_tokens` of due items, or nothing. Subagent turns get nothing.
-- Data is stored in plaintext under `$HERMES_HOME/agenda/`: `open.json` for open items, `archive.jsonl` for closed ones (append-only) and `seen.json`, which records what each chat was last shown. No message text is stored.
-- Shell commands run only for hard-deadline reminders. With `reminders: wake` the plugin runs `hermes wake add` and `hermes wake cancel`. With `cron` it runs `hermes cron create` and `hermes cron remove` for one-shot jobs named `agenda-reminder`; inside a cron run it creates none unless `cron.allow_agent_scheduling` is on. With `off` it runs nothing.
-- No network calls, credentials, telemetry or background processes.
+- Each turn, Hermes's `pre_llm_call` hook (and the per-turn hook in other agents) adds up to `max_tokens` of due items, or nothing. Hermes subagent turns get nothing.
+- Data is stored in plaintext under `$HERMES_HOME/agenda/` (or `$AGENDA_DIR`), with permissions from your umask: `open.json` for open items, `archive.jsonl` for closed ones (append-only), `seen.json`, which records which list each chat was last shown, each item's project (its git remote, such as `github.com/you/repo`, or its folder path), `cancels.json` (only while an alarm cancel is being retried), and `.lock`, which keeps two agents from writing at once. No message text is stored.
+- The store is shared by every agent on the machine that uses it. Item text and context added in one agent are shown to the models of the others, including models from other providers.
+- In Hermes the plugin runs in-process. Other agents start `bin/agenda` (Python): MCP clients keep it running as a child process for the session, and the per-turn hooks and the Pi and OpenCode adapters run it once per call.
+- Shell commands run only for hard-deadline reminders. With `reminders: wake` Hermes runs `hermes wake add` and `hermes wake cancel`. With `cron` it runs `hermes cron create` and `hermes cron remove` for one-shot jobs named `agenda-reminder`; inside a cron run it creates none unless `cron.allow_agent_scheduling` is on. With `off` it creates none. Closing, snoozing or rescheduling an item that has an alarm cancels it with `hermes wake cancel` or `hermes cron remove`, from whichever agent does it.
+- Agenda's own code makes no network calls and has no credentials or telemetry. Your agent sends the due list to its model provider as part of the prompt.
 
 MIT licensed.

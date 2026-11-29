@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [ { "command": "./bin/agenda hook cursor" } ]
+  }
+}
