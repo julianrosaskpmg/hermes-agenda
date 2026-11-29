@@ -32,8 +32,9 @@ export default function (pi: any) {
   // The injected message is kept in the session, so the core only returns a new or changed list.
   pi.on("before_agent_start", async (event: any, ctx: any) => {
     if (event.messageType !== "user") return;
-    const sid = ctx.sessionManager?.getSessionId?.() ?? "default";
-    const text = await run(["hook", "text", `pi:${sid}`]).catch(() => "");
+    // No session id: no dedupe, so the full list goes each time rather than being wrongly held back.
+    const sid = ctx.sessionManager?.getSessionId?.();
+    const text = await run(sid ? ["hook", "text", `pi:${sid}`] : ["hook", "text"]).catch(() => "");
     if (text) return { message: { customType: "agenda", content: text, display: false } };
   });
 }

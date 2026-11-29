@@ -73,7 +73,8 @@ class StoreSafety(Store):
         self.assertEqual(self.items(), [])
 
     def test_ids_are_unique(self):
-        with mock.patch.object(self.core.secrets, "token_hex", side_effect=["aaaa", "aaaa", "bbbb"]):
+        ids = iter(["aaaa", "aaaa", "bbbb"])
+        with mock.patch.object(self.core.secrets, "token_hex", side_effect=lambda n: next(ids) if n == 2 else os.urandom(n).hex()):
             self.assertEqual(self.add(), "aaaa")
             self.assertEqual(self.add(), "bbbb")
 
@@ -86,17 +87,61 @@ class StoreSafety(Store):
         self.assertTrue(h({"action": "add", "text": "x", "when": "+1h", "context": "c", "owner": "bob"}).startswith("error:"))
 
 
+    def test_reused_short_id_still_archives_both(self):
+        ids = iter(["aaaa", "aaaa"])
+        with mock.patch.object(self.core.secrets, "token_hex", side_effect=lambda n: next(ids) if n == 2 else os.urandom(n).hex()):
+            for text in ("first", "second"):
+                self.add(text)
+                self.assertEqual(self.core.handle({"action": "done", "id": "aaaa"}), "done [aaaa] archived")
+        self.assertEqual(len((self.dir / "archive.jsonl").read_text().splitlines()), 2)
+
+    def test_partial_archive_tail_does_not_swallow_the_next_close(self):
+        iid = self.add("kept")
+        (self.dir / "archive.jsonl").write_text('{"id": "dead", "text": "cut')
+        self.core.handle({"action": "done", "id": iid})
+        self.assertIn("kept", self.core.handle({"action": "search", "query": "kept"}))
+
+    def test_failed_close_is_rolled_back_so_later_edits_count(self):
+        iid = self.add("old text")
+        with mock.patch.object(self.core, "_save", side_effect=OSError(28, "No space left on device")):
+            self.assertTrue(self.core.handle({"action": "done", "id": iid}).startswith("error:"))
+        self.assertFalse((self.dir / "archive.jsonl").read_text().strip())
+        self.core.handle({"action": "edit", "id": iid, "text": "new text"})
+        self.core.handle({"action": "drop", "id": iid, "note": "moot"})
+        recs = [json.loads(l) for l in (self.dir / "archive.jsonl").read_text().splitlines()]
+        self.assertEqual([(r["text"], r["status"]) for r in recs], [("new text", "dropped")])
+
+    def test_malformed_record_is_an_error_and_hooks_survive(self):
+        self.dir.mkdir(parents=True)
+        (self.dir / "open.json").write_text('[{"id": "bad", "when": 123}]')
+        self.assertTrue(self.core.handle({"action": "add", "text": "x", "when": "+1h", "context": "c"}).startswith("error:"))
+        self.assertEqual((self.dir / "open.json").read_text(), '[{"id": "bad", "when": 123}]')
+        self.assertEqual(self.run_bin("hook", "text", "s").returncode, 0)
+
+    def test_huge_duration_is_a_validation_error(self):
+        self.assertTrue(self.core.handle({"action": "add", "text": "x", "when": "+99999999999d", "context": "c"}).startswith("error:"))
+
+    def test_busy_store_gives_up_with_an_error(self):
+        self.add()
+        with open(self.dir / ".lock", "a") as f, mock.patch.object(self.core, "LOCK_WAIT", 0.2):
+            self.core.fcntl.flock(f, self.core.fcntl.LOCK_EX)
+            self.assertIn("busy", self.core.handle({"action": "list"}))
+
+
 class FakeAlarms:
-    def __init__(self, cancel_error=None):
-        self.cancel_error, self.cancelled, self.n = cancel_error, [], 0
+    def __init__(self, cancel_error=None, fail_ids=()):
+        self.cancel_error, self.fail_ids, self.cancelled, self.n = cancel_error, set(fail_ids), [], 0
+        self.off = False
 
     def set(self, when, prompt):
+        if self.off:
+            return None, ""
         self.n += 1
         return f"w{self.n}", ""
 
     def cancel(self, wid):
         self.cancelled.append(wid)
-        return self.cancel_error
+        return "exit 1" if wid in self.fail_ids else self.cancel_error
 
 
 class Alarms(Store):
@@ -132,6 +177,58 @@ class Alarms(Store):
         self.core.handle({"action": "edit", "id": iid, "remind_at": "+1h"})
         self.assertEqual(self.items()[0]["wake_id"], "w2")
         self.assertEqual(alarms.cancelled, ["w1"])
+
+    def test_replaced_alarm_that_wont_cancel_is_kept_and_retried(self):
+        alarms = FakeAlarms(fail_ids={"w1"})
+        self.core.configure(alarms=alarms)
+        iid = self.add(remind_at="+30m")
+        self.assertIn("alarm w1 may still fire", self.core.handle({"action": "edit", "id": iid, "remind_at": "+1h"}))
+        self.assertEqual(self.items()[0]["stale_alarms"], ["w1"])
+        out = self.core.handle({"action": "done", "id": iid})
+        self.assertIn("alarm w1 may still fire", out)
+        rec = json.loads((self.dir / "archive.jsonl").read_text())
+        self.assertEqual(rec["stale_alarms"], ["w1"])
+        self.assertNotIn("wake_id", rec)
+        self.assertEqual(alarms.cancelled, ["w1", "w1", "w2"])
+
+    def test_alarm_is_taken_back_when_the_save_fails(self):
+        alarms = FakeAlarms()
+        self.core.configure(alarms=alarms)
+        with mock.patch.object(self.core, "_save", side_effect=OSError(28, "No space left on device")):
+            out = self.core.handle({"action": "add", "text": "x", "when": "+1h", "context": "c", "remind_at": "+30m"})
+        self.assertTrue(out.startswith("error:"))
+        self.assertEqual(alarms.cancelled, ["w1"])
+
+    def test_reschedule_with_reminders_off_says_the_old_alarm_stands(self):
+        alarms = FakeAlarms()
+        self.core.configure(alarms=alarms)
+        iid = self.add(remind_at="+30m")
+        alarms.off = True
+        self.assertIn("earlier alarm still stands", self.core.handle({"action": "edit", "id": iid, "remind_at": "+1h"}))
+
+    def fake_hermes(self, body):
+        fake = Path(self.tmp.name) / "fakebin"
+        fake.mkdir(exist_ok=True)
+        (fake / "hermes").write_text("#!/bin/sh\n" + body)
+        (fake / "hermes").chmod(0o755)
+        return {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}"}
+
+    def test_hermes_alarms_cancel_in_the_profile_that_set_them(self):
+        spec = importlib.util.spec_from_file_location("ha", ROOT / "core" / "hermes_alarms.py")
+        ha = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ha)
+        log = Path(self.tmp.name) / "h.log"
+        env = self.fake_hermes(f'echo "$HERMES_HOME $*" >> {log}\n'
+                               'case "$1 $2" in "wake add") echo "wake 0123456789ab at x: t";; '
+                               '"wake cancel") [ "$HERMES_HOME" = /p/a ] && echo cancelled || echo "profile not found" >&2; exit 1;; esac\n')
+        with mock.patch.dict(os.environ, env):
+            a = ha.HermesAlarms(home=lambda: "/p/a")
+            wid, _ = a.set(datetime.now(timezone.utc), "x")
+            self.assertEqual(wid, "0123456789ab@/p/a")
+            b = ha.HermesAlarms(home=lambda: "/p/b", cancel_only=True)
+            self.assertIsNone(b.cancel(wid))
+            self.assertEqual(log.read_text().splitlines()[-1].split()[0], "/p/a")
+            self.assertEqual(b.cancel("0123456789ab"), "profile not found")
 
     def test_bin_cancels_in_hermes_home_not_store_parent(self):
         fake = Path(self.tmp.name) / "fakebin"
@@ -189,6 +286,17 @@ class DueList(Store):
         (self.dir / "open.json").write_text(json.dumps(items))
         self.assertTrue(self.core.due_now("s")[1])
 
+    def test_snooze_that_ended_between_turns_is_fresh(self):
+        iid = self.add()
+        self.assertTrue(self.core.due_now("s")[1])
+        items = self.items()
+        items[0]["snooze_until"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        (self.dir / "open.json").write_text(json.dumps(items))
+        seen = json.loads((self.dir / "seen.json").read_text())
+        seen["s"]["t"] -= 60
+        (self.dir / "seen.json").write_text(json.dumps(seen))
+        self.assertTrue(self.core.due_now("s")[1])
+
     def test_new_session_with_nothing_due_says_nothing(self):
         self.assertEqual(self.core.due_now("fresh"), (None, False))
 
@@ -221,10 +329,20 @@ class Runner(Store):
         self.assertEqual(out[1]["error"]["code"], -32602)
         self.assertTrue(out[2]["result"]["isError"])
 
+    def test_mcp_checks_the_envelope_and_answers_batches(self):
+        out = self.mcp({"id": 1, "method": "tools/call", "params": {"name": "agenda", "arguments": {"action": "list"}}},
+                       "\n", {"jsonrpc": "2.0", "id": {"x": 1}, "method": "ping"},
+                       "\n", [{"jsonrpc": "2.0", "id": 7, "method": "ping"}, {"jsonrpc": "2.0", "method": "notifications/x"},
+                              {"jsonrpc": "2.0", "id": 8, "method": "ping"}])
+        self.assertEqual(out[0]["error"]["code"], -32600)
+        self.assertEqual(out[1]["error"]["code"], -32600)
+        self.assertEqual([r["id"] for r in out[2]], [7, 8])
+
     def test_cli_rejects_unknown_and_reserved_options(self):
         self.assertNotEqual(self.run_bin("list", "--action", "drop").returncode, 0)
         self.assertNotEqual(self.run_bin("add", "x", "--when", "+1h", "--context", "c", "--typo").returncode, 0)
         self.assertNotEqual(self.run_bin("add", "x", "--when").returncode, 0)
+        self.assertNotEqual(self.run_bin("add", "x", "--when", "+2h", "--context", "--typo").returncode, 0)
         self.assertEqual(self.run_bin("add", "x", "--when", "+1h", "--context", "c").returncode, 0)
 
     def test_call_exit_codes(self):

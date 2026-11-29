@@ -47,52 +47,62 @@ VERSION = "1.1.0"
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")  # MCP revisions this server speaks
 
 
+def _rpc(msg, tool):
+    """One JSON-RPC message -> its reply, or None for notifications and stray replies."""
+    def error(code, text, mid=None):
+        return {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": text}}
+
+    if not isinstance(msg, dict):
+        return error(-32600, "invalid request")
+    if "method" not in msg and ("result" in msg or "error" in msg):
+        return None  # a reply to a request we never send
+    mid = msg.get("id")
+    good_id = "id" not in msg or (isinstance(mid, (str, int)) and not isinstance(mid, bool))
+    if msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str) or not good_id:
+        return error(-32600, "invalid request", mid if good_id else None)
+    if "id" not in msg:
+        return None  # notification
+    method, params = msg["method"], msg.get("params") if isinstance(msg.get("params"), dict) else {}
+    try:
+        if method == "initialize":
+            asked = params.get("protocolVersion")
+            result = {"protocolVersion": asked if asked in PROTOCOLS else PROTOCOLS[0],
+                      "capabilities": {"tools": {}}, "serverInfo": {"name": "agenda", "version": VERSION}}
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            result = {"tools": [tool]}
+        elif method == "tools/call":
+            if params.get("name") != "agenda":
+                return error(-32602, f"unknown tool {params.get('name')!r}", mid)
+            text = core.handle(params.get("arguments") if params.get("arguments") is not None else {})
+            result = {"content": [{"type": "text", "text": text}], "isError": core.is_error(text)}
+        else:
+            return error(-32601, f"method not found: {method}", mid)
+    except Exception as e:
+        return error(-32603, f"internal error: {e}", mid)
+    return {"jsonrpc": "2.0", "id": mid, "result": result}
+
+
 def mcp():
-    """Minimal MCP over stdio (newline-delimited JSON-RPC): initialize, ping, tools/list, tools/call.
-    A bad message gets a JSON-RPC error and the server keeps reading."""
+    """Minimal MCP over stdio (newline-delimited JSON-RPC, batches included): initialize, ping,
+    tools/list, tools/call. A bad message gets a JSON-RPC error and the server keeps reading."""
     tool = {"name": "agenda", "description": core.SCHEMA["description"], "inputSchema": core.SCHEMA["parameters"]}
-
-    def send(mid, result=None, error=None):
-        msg = {"jsonrpc": "2.0", "id": mid}
-        msg.update({"error": error} if error else {"result": result})
-        print(json.dumps(msg), flush=True)
-
     for line in sys.stdin:
         if not line.strip():
             continue
         try:
             msg = json.loads(line)
         except ValueError:
-            send(None, error={"code": -32700, "message": "parse error"})
-            continue
-        if not isinstance(msg, dict) or not isinstance(msg.get("method"), str):
-            if isinstance(msg, dict) and "method" not in msg and ("result" in msg or "error" in msg):
-                continue  # a reply to a request we never send
-            send(msg.get("id") if isinstance(msg, dict) else None, error={"code": -32600, "message": "invalid request"})
-            continue
-        if "id" not in msg:
-            continue  # notification
-        mid, method = msg["id"], msg["method"]
-        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-        try:
-            if method == "initialize":
-                asked = params.get("protocolVersion")
-                send(mid, {"protocolVersion": asked if asked in PROTOCOLS else PROTOCOLS[0],
-                           "capabilities": {"tools": {}}, "serverInfo": {"name": "agenda", "version": VERSION}})
-            elif method == "ping":
-                send(mid, {})
-            elif method == "tools/list":
-                send(mid, {"tools": [tool]})
-            elif method == "tools/call":
-                if params.get("name") != "agenda":
-                    send(mid, error={"code": -32602, "message": f"unknown tool {params.get('name')!r}"})
-                    continue
-                text = core.handle(params.get("arguments") if params.get("arguments") is not None else {})
-                send(mid, {"content": [{"type": "text", "text": text}], "isError": core.is_error(text)})
+            reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
+        else:
+            if isinstance(msg, list):
+                reply = [r for r in (_rpc(m, tool) for m in msg) if r] if msg else \
+                    {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "empty batch"}}
             else:
-                send(mid, error={"code": -32601, "message": f"method not found: {method}"})
-        except Exception as e:
-            send(mid, error={"code": -32603, "message": f"internal error: {e}"})
+                reply = _rpc(msg, tool)
+        if reply:
+            print(json.dumps(reply), flush=True)
 
 
 def hook(host, session=None):
@@ -141,7 +151,7 @@ def cli(argv):
             key = a[2:].replace("-", "_")
             if key not in OPTIONS:
                 sys.exit(f"agenda: unknown option {a}")
-            if not rest:
+            if not rest or rest[0].startswith("--"):
                 sys.exit(f"agenda: {a} needs a value")
             args[key] = rest.pop(0)
         elif action in POSITIONAL and POSITIONAL[action] not in args:

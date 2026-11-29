@@ -2,7 +2,8 @@
 
 The Hermes adapter sets alarms with these. Other adapters use cancel_only=True: they can't set a
 Hermes alarm, but closing an item from any agent still cancels the alarm Hermes set for it.
-Alarm ids are a wake id, or "cron:<id>" for a cron job.
+Alarm ids are "<wake id>@<Hermes home>" or "cron:<job id>@<Hermes home>", so an alarm is always
+cancelled in the profile that set it. Ids from before 1.1 have no "@" and use the current home.
 """
 import os, re, subprocess
 
@@ -13,10 +14,11 @@ class HermesAlarms:
         self.home, self.backend, self.deliver = home, backend, deliver
         self.cron_blocked, self.cancel_only = cron_blocked, cancel_only
 
-    def _run(self, argv):
-        """Run a hermes CLI command in the active profile (the context-local home is not inherited by children)."""
-        return subprocess.run(argv, capture_output=True, text=True, timeout=30,
-                              env={**os.environ, "HERMES_HOME": str(self.home())})
+    def _run(self, argv, home=None):
+        """Run a hermes CLI command in a profile, by default the active one (the context-local home is
+        not inherited by children). 15s keeps a close within the Pi adapter's 60s limit."""
+        return subprocess.run(argv, capture_output=True, text=True, timeout=15,
+                              env={**os.environ, "HERMES_HOME": str(home or self.home())})
 
     def _backend(self):
         return self.backend() if callable(self.backend) else self.backend
@@ -30,29 +32,32 @@ class HermesAlarms:
         backend = self._backend()
         if backend == "off":
             return None, ""
+        home = str(self.home())
         try:
             if backend == "cron":
                 if self.cron_blocked():
                     return None, "reminder not set: this is a cron run and cron.allow_agent_scheduling is off"
                 out = self._run(["hermes", "cron", "create", when.isoformat(timespec="minutes"), prompt,
-                                 "--name", "agenda-reminder", "--repeat", "1", "--deliver", self._deliver()]).stdout
+                                 "--name", "agenda-reminder", "--repeat", "1", "--deliver", self._deliver()], home).stdout
                 m = re.search(r"Created job: ([0-9a-f]{12})", out)
                 wid = f"cron:{m[1]}" if m else None
             else:
-                out = self._run(["hermes", "wake", "add", when.strftime("%Y-%m-%d %H:%M"), prompt]).stdout
+                out = self._run(["hermes", "wake", "add", when.strftime("%Y-%m-%d %H:%M"), prompt], home).stdout
                 m = re.search(r"wake ([0-9a-f]{12})", out)
                 wid = m[1] if m else None
         except Exception:
             wid = None
-        return wid, "" if wid else "reminder not set: the reminder backend did not confirm it"
+        return (f"{wid}@{home}", "") if wid else (None, "reminder not set: the reminder backend did not confirm it")
 
     def cancel(self, wid):
-        """Whatever the backend is now, an alarm for a closed item must go. Returns None when it's gone
-        (cancelled now, or already fired or removed), else a short reason it may still fire."""
-        wid = str(wid)
-        argv = ["hermes", "cron", "remove", wid[5:]] if wid.startswith("cron:") else ["hermes", "wake", "cancel", wid]
+        """Whatever the backend is now, an alarm for a closed item must go. Returns None only when the
+        backend says it's gone (cancelled now, or already fired or removed), else a short reason."""
+        alarm, _, home = str(wid).partition("@")
+        cron = alarm.startswith("cron:")
+        job = alarm[5:] if cron else alarm
+        argv = ["hermes", "cron", "remove", job] if cron else ["hermes", "wake", "cancel", job]
         try:
-            r = self._run(argv)
+            r = self._run(argv, home or None)
         except FileNotFoundError:
             return "the hermes command isn't on PATH"
         except subprocess.TimeoutExpired:
@@ -60,8 +65,9 @@ class HermesAlarms:
         except Exception as e:
             return str(e) or type(e).__name__
         out = (r.stdout + r.stderr).strip()
-        if "no such wake" in out.lower() or "not found" in out.lower():
-            return None  # already fired or removed
-        if r.returncode == 0 and "not a `hermes` command" not in out:
-            return None  # cancelled
+        if cron:
+            if r.returncode == 0 or f"'{job}' not found" in out:  # removed, or already ran and was cleaned up
+                return None
+        elif (r.stdout.strip().splitlines() or [""])[-1].strip().lower() in ("cancelled", "no such wake"):
+            return None
         return out.splitlines()[-1][:160] if out else f"exit {r.returncode}"
