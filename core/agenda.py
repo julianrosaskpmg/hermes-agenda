@@ -8,11 +8,35 @@ configure() with three things: where the data lives, how to read a setting, and 
 cancel alarms. Everything else (the tool, the per-turn due list) is the same for all of them.
 Stdlib only.
 """
-import contextlib, contextvars, fcntl, hashlib, json, os, re, secrets, time
+import contextlib, contextvars, hashlib, json, os, re, secrets, time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple, Optional
 from zoneinfo import ZoneInfo
+try:  # Windows port: fcntl is POSIX-only; fall back to msvcrt byte-range locks
+    import fcntl
+    def _flock(f, block=True):
+        fcntl.flock(f, fcntl.LOCK_EX if block else fcntl.LOCK_EX | fcntl.LOCK_NB)
+    def _funlock(f):
+        pass
+except ImportError:
+    import msvcrt
+    def _flock(f, block=True):
+        while True:
+            try:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                return
+            except OSError:
+                if not block:
+                    raise BlockingIOError("agenda store locked")
+                time.sleep(0.05)
+    def _funlock(f):
+        try:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
 
 SOFT_CAP = 15
 TEXT_MAX, CONTEXT_MAX = 120, 300  # chars per item; enforced on add/edit
@@ -117,20 +141,23 @@ def _lock(write=True, timeout=None):
         yield False
         return
     with f:
-        if timeout is None:
-            fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            if timeout is None:
+                _flock(f)
+                yield True
+                return
+            end = time.monotonic() + timeout
+            while True:
+                try:
+                    _flock(f, block=False)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() > end:
+                        raise StoreBusy(f"the agenda store at {d} is busy (another agent is using it); try again")
+                    time.sleep(0.05)
             yield True
-            return
-        end = time.monotonic() + timeout
-        while True:
-            try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() > end:
-                    raise StoreBusy(f"the agenda store at {d} is busy (another agent is using it); try again")
-                time.sleep(0.05)
-        yield True
+        finally:
+            _funlock(f)
 
 
 def setting(key, default):

@@ -233,7 +233,7 @@ class StoreSafety(Store):
     def test_busy_store_gives_up_with_an_error(self):
         self.add()
         with open(self.dir / ".lock", "a") as f, mock.patch.object(self.core, "LOCK_WAIT", 0.2):
-            self.core.fcntl.flock(f, self.core.fcntl.LOCK_EX)
+            self.core._flock(f)
             self.assertIn("busy", self.core.handle({"action": "list"}))
 
 
